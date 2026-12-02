@@ -500,7 +500,7 @@ def collect(config):
                 if confirmed and policy:
                     publish(rid, client, target, "delivered", policy["key"], receipt="desktop_history_confirmed")
                 continue
-            if config["targets"].get(target, {}).get("transport") == "codex-desktop":
+            if config["targets"].get(target, {}).get("transport") in {"codex-desktop", "chatgpt-web"}:
                 continue
             row = con.execute("SELECT expires,reply FROM replies WHERE id=?", (rid,)).fetchone()
             client_config = config["clients"].get(client)

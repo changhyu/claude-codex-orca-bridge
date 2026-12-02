@@ -203,6 +203,12 @@ ingress:
 
 탐색할 환경 ID를 쉼표로 구분해 `BRIDGE_CODEX_ENVIRONMENTS`에 지정하세요. 빈 값은 클라우드 자동 탐색을 끕니다. 워커, 콜백, MCP 서버와 탐색 프로세스에 동일한 값을 적용하세요. 환경을 제외하거나 예전 버전에서 업그레이드할 때는 서비스를 중지하고 `worker.json`에서 해당 환경 또는 환경 ID가 기록되지 않은 `source: codex-bridge-environment` 대상을 제거하세요. 관련 별칭도 각 클라이언트의 `allow`에서 제거한 뒤 재시작하면 허용된 환경을 다시 탐색할 수 있습니다. 수동으로 등록한 수신처는 별도로 관리합니다.
 
+### Codex Cloud / ChatGPT Web 선택적 어댑터 (`examples/`)
+
+로컬 `Codex.app` IPC 소켓(`~/.codex/ipc/ipc.sock`)이 비활성 상태이거나 `/local/<thread_id>` 웹 스레드를 연결해야 할 때는 아래 선택적 예제를 사용할 수 있습니다(코어 stdlib 정책을 유지하기 위해 `examples/`에 분리되어 있습니다):
+- [examples/chatgpt-web/chatgpt_web_bridge.mjs](examples/chatgpt-web/chatgpt_web_bridge.mjs): `ego-browser` 기반 ChatGPT Web(`/c/<id>`) 및 Codex Cloud 웹(`/local/<id>`, `[data-turn-key]`) 통합 전달/회신 스크립트(`secure_bridge.py`에서 `chatgpt-web` 전송은 `callback.sqlite3` 미존재로 즉시 `reply_expired` 처리하지 않도록 지원).
+- [examples/cloud-direct/create_codex_cloud.py](examples/cloud-direct/create_codex_cloud.py): `wss://codex-cloud-backend.chatgpt.com/`에 직접 스레드를 생성하는 선택적 헬퍼(별도 venv의 `websockets` 및 `~/.codex/auth.json` 로그인 필요).
+
 ---
 
 ## 보안 원칙 및 주의사항
