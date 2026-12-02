@@ -399,6 +399,61 @@ class BridgeSmokeTest(unittest.TestCase):
         self.assertEqual(len(lines), 1)
         self.assertIn("ConnectionRefusedError", lines[0])
 
+    def test_codex_connector_and_outbound_smoke(self):
+        import codex_connector
+        import codex_outbound
+        import secure_bridge
+
+        self.assertEqual(codex_connector.PATHS, {"/mcp", "/mcp/codex"})
+        self.assertTrue(
+            codex_outbound.eligible(
+                {"transport": "codex-desktop", "host": "durable", "source": "mac-auto-registry", "available": True}
+            )
+        )
+        self.assertFalse(
+            codex_outbound.eligible(
+                {"transport": "codex-desktop", "host": "durable", "source": "mac-auto-registry", "available": False}
+            )
+        )
+
+        import secrets
+        token = secrets.token_hex(32)
+        worker = {
+            "clients": {"codex": {"key": token, "allow": ["claude-vp"]}},
+            "targets": {"claude-vp": {"transport": "claude", "id": "session_TestClaude1234567890", "display_name": "Claude VP"}},
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state_dir = root / "state"
+            state_dir.mkdir(mode=0o700)
+            worker_path = root / "worker.json"
+            worker_path.write_text(json.dumps(worker), encoding="utf-8")
+            os.chmod(worker_path, 0o600)
+            with patch.object(secure_bridge, "BASE", root), patch.object(secure_bridge, "ROOT", state_dir):
+                code, init_res = codex_connector.handle(
+                    secure_bridge,
+                    token,
+                    json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25"}}).encode(),
+                )
+                self.assertEqual(code, 200)
+                self.assertEqual(init_res["result"]["serverInfo"]["name"], "codex-bridge-mcp")
+
+                code, list_res = codex_connector.handle(
+                    secure_bridge,
+                    token,
+                    json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "bridge_list", "arguments": {}}}).encode(),
+                )
+                self.assertEqual(code, 200)
+                self.assertEqual(json.loads(list_res["result"]["content"][0]["text"])[0]["alias"], "claude-vp")
+
+                code, err_res = codex_connector.handle(
+                    secure_bridge,
+                    token,
+                    json.dumps({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "bridge_status", "arguments": {"request_id": "0" * 32}}}).encode(),
+                )
+                self.assertEqual(code, 200)
+                self.assertTrue(err_res["result"].get("isError"))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -209,6 +209,16 @@ ingress:
 - [examples/chatgpt-web/chatgpt_web_bridge.mjs](examples/chatgpt-web/chatgpt_web_bridge.mjs): `ego-browser` 기반 ChatGPT Web(`/c/<id>`) 및 Codex Cloud 웹(`/local/<id>`, `[data-turn-key]`) 통합 전달/회신 스크립트(`secure_bridge.py`에서 `chatgpt-web` 전송은 `callback.sqlite3` 미존재로 즉시 `reply_expired` 처리하지 않도록 지원).
 - [examples/cloud-direct/create_codex_cloud.py](examples/cloud-direct/create_codex_cloud.py): `wss://codex-cloud-backend.chatgpt.com/`에 직접 스레드를 생성하는 선택적 헬퍼(별도 venv의 `websockets` 및 `~/.codex/auth.json` 로그인 필요).
 
+### Codex 원격 Streamable HTTP MCP (`/mcp`, `/mcp/codex`)
+
+`src/codex_connector.py`는 Codex 앱·CLI 및 원격 커스텀 MCP 커넥터용 Streamable HTTP MCP 엔드포인트(`/mcp` 및 `/mcp/codex`)를 제공합니다(`Authorization: Bearer <client.key>` 인증, `bridge_list`·`bridge_send`·`bridge_status`·`bridge_wait_for_reply`·`bridge_receive_files` 노출).
+
+```bash
+codex mcp add bridge --url https://<콜백 도메인>/mcp --bearer-token-env-var BRIDGE_CODEX_TOKEN
+```
+
+또한 `codex_outbound.py`는 `codex-bridge-environment`, `mac-auto-registry`, `user-designated` 소스의 `codex-desktop`(`host: "durable"`) Cloud 스레드에서 `브릿지 전송 <대상별칭>` 명령을 지원합니다.
+
 ---
 
 ## 보안 원칙 및 주의사항

@@ -23,7 +23,8 @@ READ_WINDOW = 180
 
 def eligible(row):
     return (row.get("transport") == "codex-desktop" and row.get("host") == "durable"
-            and row.get("source") in {"codex-bridge-environment", "user-designated"})
+            and row.get("available", True) is not False
+            and row.get("source") in {"codex-bridge-environment", "mac-auto-registry", "user-designated"})
 
 
 def parse(items):

@@ -600,10 +600,12 @@ class Callback(BaseHTTPRequestHandler):
             return self.handle_return_file_upload()
         if cloud_inbox.PATH.fullmatch(self.path):
             return self.handle_cloud_inbox()
+        import codex_connector
         match = re.fullmatch(r"/v1/(replies|orca-replies|dispatch)/([a-f0-9]{32})", self.path)
         peer = self.path in {claude_peer.ROUTE + "/" + action for action in ("enroll", "send", "status")}
         mcp = self.path == claude_connector.PATH
-        if not match and not peer and not mcp:
+        codex_mcp = self.path in codex_connector.PATHS
+        if not match and not peer and not mcp and not codex_mcp:
             self.send_error(404)
             return
         headers = self.headers.get_all(claude_connector.HEADER if mcp else "Authorization", [])
@@ -622,8 +624,9 @@ class Callback(BaseHTTPRequestHandler):
             raw = self.rfile.read(count)
             if len(raw) != count:
                 raise ValueError
-            if mcp:
-                status_code, payload = claude_connector.handle(bridge_api, credential, raw)
+            if mcp or codex_mcp:
+                handler = claude_connector.handle if mcp else codex_connector.handle
+                status_code, payload = handler(bridge_api, credential, raw)
                 body = json.dumps(payload).encode() if payload is not None else b""
                 self.send_response(status_code)
                 if body:
@@ -738,7 +741,8 @@ class Callback(BaseHTTPRequestHandler):
                 self.send_error(429)
                 return
             return self.handle_cloud_inbox()
-        if self.path == claude_connector.PATH:
+        import codex_connector
+        if self.path in {claude_connector.PATH, *codex_connector.PATHS}:
             self.send_response(405)
             self.send_header("Allow", "POST")
             self.send_header("Content-Length", "0")
