@@ -454,6 +454,195 @@ class BridgeSmokeTest(unittest.TestCase):
                 self.assertEqual(code, 200)
                 self.assertTrue(err_res["result"].get("isError"))
 
+    def test_trusted_macos_apps_and_cli_env(self):
+        import agent_mesh_mcp
+        import secure_bridge
+
+        self.assertIn("/Applications/Claude.app/Contents/", agent_mesh_mcp.TRUSTED_APPS)
+        self.assertIn("/Applications/Gemini.app/Contents/", agent_mesh_mcp.TRUSTED_APPS)
+        self.assertIn("/Applications/ChatGPT.app/Contents/", agent_mesh_mcp.TRUSTED_APPS)
+        env = secure_bridge._cli_env()
+        self.assertIn("/opt/homebrew/bin", env["PATH"].split(":"))
+        self.assertIn(str(Path.home() / ".local/bin"), env["PATH"].split(":"))
+
+    def test_mac_session_registry_scans_claude_gemini_and_codex_without_browser(self):
+        import sqlite3
+        import mac_session_registry as reg
+
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            # 1) Claude.app local session JSON
+            claude_dir = home / "Library/Application Support/Claude/claude-code-sessions/org1/acct1"
+            claude_dir.mkdir(parents=True)
+            claude_cid = "11111111-2222-3333-4444-555555555555"
+            (claude_dir / "local_demo.json").write_text(
+                json.dumps({
+                    "cliSessionId": claude_cid,
+                    "sessionId": "local_demo",
+                    "title": "Claude Demo",
+                    "cwd": str(home / "work"),
+                    "isArchived": False,
+                }),
+                encoding="utf-8",
+            )
+            c_rows, c_arch = reg.claude_app_rows(home)
+            self.assertEqual(len(c_rows), 1)
+            self.assertEqual(c_rows[0]["transport"], "claude-app")
+            self.assertEqual(c_rows[0]["id"], claude_cid)
+            self.assertEqual(c_arch, set())
+
+            # 2) Gemini / Antigravity local SQLite DB
+            gem_dir = home / ".gemini/antigravity-cli"
+            gem_dir.mkdir(parents=True)
+            gem_db = gem_dir / "conversation_summaries.db"
+            gem_cid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+            killed_cid = "99999999-bbbb-cccc-dddd-eeeeeeeeeeee"
+            with sqlite3.connect(gem_db) as con:
+                con.execute(
+                    "CREATE TABLE conversation_summaries ("
+                    "conversation_id text PRIMARY KEY, title text, workspace_uris text, "
+                    "status text, parent_conversation_id text, last_modified_time text, killed integer)"
+                )
+                con.execute(
+                    "INSERT INTO conversation_summaries VALUES (?,?,?,?,?,?,?)",
+                    (gem_cid, "Gemini Demo", json.dumps([f"file://{home}/work"]), "CASCADE_RUN_STATUS_IDLE", "", "2026-12-04 00:00:00", 0),
+                )
+                con.execute(
+                    "INSERT INTO conversation_summaries VALUES (?,?,?,?,?,?,?)",
+                    (killed_cid, "Killed Demo", json.dumps([f"file://{home}/work"]), "CASCADE_RUN_STATUS_IDLE", "", "2026-12-04 00:00:01", 1),
+                )
+            g_rows, g_arch = reg.gemini_app_rows(home, project_dir=home / "work")
+            self.assertEqual(len(g_rows), 1)
+            self.assertEqual(g_rows[0]["transport"], "gemini-app")
+            self.assertEqual(g_rows[0]["id"], gem_cid)
+            self.assertEqual(g_rows[0]["cwd"], str(home / "work"))
+            self.assertEqual(g_arch, {killed_cid})
+
+            # 3) Reconcile assigns deterministic aliases & delivery paths
+            cfg = {"targets": {}, "clients": {"agent": {"allow": []}}}
+            seen = reg.reconcile(cfg, c_rows + g_rows, c_arch | g_arch, 1700000000.0)
+            self.assertEqual(len(seen), 2)
+            transports = {cfg["targets"][a]["transport"]: cfg["targets"][a]["delivery_path"] for a in seen}
+            self.assertEqual(transports, {"claude-app": "claude_app_cli", "gemini-app": "gemini_app_cli"})
+            self.assertEqual(set(cfg["clients"]["agent"]["allow"]), seen)
+
+    def test_claude_app_and_gemini_app_direct_cli_reply_capture(self):
+        import importlib
+        import time as _time
+        import secure_bridge
+        import secure_mcp
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            os.environ["SECURE_BRIDGE_STATE"] = str(tmp_path / "state")
+            importlib.reload(secure_bridge)
+            importlib.reload(secure_mcp)
+            secure_bridge.BASE = tmp_path
+            secure_bridge.ensure_state()
+
+            key = secrets.token_hex(32)
+            claude_id = "11111111-2222-3333-4444-555555555555"
+            gemini_id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+            worker_cfg = {
+                "https_origin": "https://bridge.example.com",
+                "clients": {"agent": {"key": key, "allow": ["claude-app-demo", "gemini-app-demo"], "label": "Local Agent"}},
+                "targets": {
+                    "claude-app-demo": {"transport": "claude-app", "host": "local", "id": claude_id, "cwd": str(tmp_path), "available": True},
+                    "gemini-app-demo": {"transport": "gemini-app", "host": "local", "id": gemini_id, "cwd": str(tmp_path), "available": True},
+                },
+            }
+            client_cfg = {"id": "agent", "key": key, "allow": ["claude-app-demo", "gemini-app-demo"], "label": "Local Agent"}
+            worker_file = tmp_path / "worker.json"
+            worker_file.write_text(json.dumps(worker_cfg), encoding="utf-8")
+            os.chmod(worker_file, 0o600)
+
+            woke = []
+            secure_bridge._WORKER_WAKE = lambda _x: woke.append(True)
+
+            class FakeProc:
+                def __init__(self, reply_text):
+                    self._reply = reply_text
+
+                def communicate(self, input=None, timeout=None):
+                    return (self._reply, "")
+
+                def kill(self):
+                    pass
+
+            for alias, expected_reply, cli_flag in (
+                ("claude-app-demo", "CLAUDE-PONG", "-p"),
+                ("gemini-app-demo", "GEMINI-PONG", "--print"),
+            ):
+                resp = secure_mcp.call("bridge_send", {"target": alias, "message": "ping"}, client_cfg)
+                rid = resp["request_id"]
+                seen_cmds = []
+
+                def fake_popen(cmd, **kwargs):
+                    seen_cmds.append(cmd)
+                    return FakeProc(expected_reply)
+
+                with patch.object(secure_bridge, "CLAUDE_CLI", sys.executable), \
+                        patch.object(secure_bridge, "GEMINI_CLI", sys.executable), \
+                        patch("secure_bridge.subprocess.Popen", side_effect=fake_popen):
+                    secure_bridge.process(secure_bridge.location("requests", rid), worker_cfg)
+
+                self.assertIn(cli_flag, seen_cmds[0])
+                deadline = _time.monotonic() + 2.0
+                while _time.monotonic() < deadline:
+                    secure_bridge.collect(worker_cfg)
+                    st = secure_mcp.call("bridge_status", {"request_id": rid}, client_cfg)
+                    if st.get("state") == "replied":
+                        break
+                    _time.sleep(0.05)
+                self.assertEqual(st["state"], "replied")
+                self.assertEqual(st["reply"], expected_reply)
+            self.assertGreaterEqual(len(woke), 2)
+
+    def test_codex_queue_delivery_fallback_to_exec_resume(self):
+        import codex_queue_delivery
+        import desktop_mailbox
+        import secure_bridge
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            os.environ["SECURE_BRIDGE_STATE"] = str(tmp_path / "state")
+            secure_bridge.BASE = tmp_path
+            secure_bridge.ROOT = tmp_path / "state"
+            secure_bridge.ensure_state()
+
+            rid = "d" * 32
+            tid = "22222222-3333-4444-5555-666666666666"
+            dest = {"transport": "codex-desktop", "host": "local", "id": tid, "cwd": str(tmp_path)}
+            popen_calls = []
+
+            class FakeStdin:
+                def __init__(self):
+                    self.buf = []
+
+                def write(self, text):
+                    self.buf.append(text)
+
+                def close(self):
+                    pass
+
+            class FakePopen:
+                def __init__(self, cmd, **kwargs):
+                    popen_calls.append(cmd)
+                    self.stdin = FakeStdin()
+
+            with patch("codex_queue_delivery.lifecycle", return_value=("idle", None)), \
+                    patch("codex_queue_delivery.subprocess.run", return_value=subprocess.CompletedProcess(["codex"], 1, "", "daemon off")), \
+                    patch("codex_queue_delivery.subprocess.Popen", side_effect=FakePopen):
+                state = codex_queue_delivery.deliver(secure_bridge, rid, dest, 1700000000.0)
+
+            self.assertEqual(state, "queued_desktop")
+            self.assertEqual(len(popen_calls), 1)
+            self.assertEqual(popen_calls[0][1:5], ["exec", "resume", "--skip-git-repo-check", tid])
+            with secure_bridge.database("callback") as con:
+                desktop_mailbox.setup(con)
+                row = con.execute("SELECT thread FROM desktop_mailbox WHERE id=?", (rid,)).fetchone()
+            self.assertEqual(row, (tid,))
+
 
 if __name__ == "__main__":
     unittest.main()

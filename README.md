@@ -23,6 +23,11 @@ Cloud AI coding sessions and local multi-agent terminals operate in separate san
   - Receives plain-text replies via single-use expiring tokens (stored only as SHA-256 hashes in SQLite).
   - Exposes a Remote MCP connector (`/mcp/claude`) so authorized Claude Cloud sessions can discover allowed local/cloud peers and dispatch tasks.
 - **Integrity-Checked File Bundles**: Transfer up to 5 attachments (5 MiB combined) in either direction (`/v1/files/...`, `/v1/return-files/...`) with SHA-256 verification and 4-hour expiry.
+- **Direct Local Desktop App Integration (Zero Browser / Zero Busy-Polling)**:
+  - **Claude.app (`claude-app`)**: Scans `~/Library/Application Support/Claude/claude-code-sessions/**/local_*.json` directly and resumes via `claude -p --resume <id>` with direct stdout reply capture and immediate `kqueue` wakeup.
+  - **Codex (`codex-desktop`)**: Scans `~/.codex/state_*.sqlite`, registers local stdio MCP (`codex mcp add`), and delivers via `codex queue --resume` with automatic fallback to `codex exec resume`.
+  - **Gemini / Antigravity (`gemini-app`)**: Scans `~/.gemini/antigravity-cli/conversation_summaries.db` (read-only) and resumes via `agy --resume <id> --print ...` with direct stdout reply capture.
+  - **Lightweight Controller (`scripts/bridge-ctl`)**: Toggle between local-only single-worker mode (`bridge-ctl on`, 0 ports/tunnels/browsers) and full cloud bidirectional mode (`bridge-ctl on --cloud`: `worker` + `callback` + `tunnel` + `cloud-direct`).
 - **Process-Incarnation Pinned Orca Routing**: Verifies both terminal `handle` and process `incarnationId` so messages are never misrouted if a terminal restarts.
 
 ### Quickstart (English)
@@ -68,6 +73,11 @@ Add `src/agent_mesh_mcp.py` or `src/secure_mcp.py` to your MCP config (see [exam
   - 요청당 일회성 만료 토큰(SHA-256 해시만 DB 저장)으로 응답을 수신합니다.
   - Claude Remote MCP 커넥터(`/mcp/claude`)를 통해 클라우드 세션이 승인된 로컬/클라우드 에이전트 목록 조회 및 메시지 발송을 수행할 수 있습니다.
 - **양방향 파일 번들 전송**: 최대 5개(합계 5 MiB) 첨부 파일 다운로드 및 작업 결과 파일 업로드(`/v1/files/...`, `/v1/return-files/...`)를 SHA-256 무결성 검증과 함께 지원합니다.
+- **3대 로컬 앱 직결 연동 (브라우저·폴링 0개)**:
+  - **Claude.app (`claude-app`)**: 로컬 세션 JSON 직접 스캔 → `claude -p --resume <id>` stdout 직결 회신 수집 + `kqueue` 즉시 깨우기.
+  - **Codex (`codex-desktop`)**: `~/.codex/state_*.sqlite` 직접 스캔 + 로컬 stdio MCP (`codex mcp add`) + `codex queue --resume` (실패 시 `codex exec resume` 자동 fallback).
+  - **Gemini / Antigravity (`gemini-app`)**: `~/.gemini/antigravity-cli/conversation_summaries.db` 읽기 전용 스캔 → `agy --resume <id> --print ...` stdout 직결 회신 수집.
+  - **초경량 통합 제어기 (`scripts/bridge-ctl`)**: 로컬 전용 단일 워커 모드(`bridge-ctl on`, 포트·터널·브라우저 0개)와 클라우드 양방향 모드(`bridge-ctl on --cloud`: `worker` + `callback` + `tunnel` + `cloud-direct`)를 한 명령으로 전환합니다.
 - **Orca 터미널 프로세스 Incarnation 고정**: 로컬 및 페어링된 Orca 에이전트 터미널의 `handle`과 `incarnationId`를 함께 검증하여, 터미널 재시작 시 다른 세션으로 오배송되는 문제를 차단합니다.
 
 ---
@@ -118,10 +128,15 @@ flowchart LR
 │   ├── client.example.json        # 단일 관리자 MCP 클라이언트 설정 예시
 │   ├── agent-client.example.json  # 로컬 워크스페이스 에이전트 공용 MCP 설정 예시
 │   └── mcp-config.example.json    # Claude Desktop / Codex / Antigravity MCP 등록 예시
+├── scripts/
+│   └── bridge-ctl                 # 초경량 로컬/클라우드 전환 제어기 (on / on --cloud / off / sync / status)
 ├── src/
 │   ├── secure_bridge.py           # 메인 CLI (configure, worker, callback, list-orca, read, reply)
+│   ├── mac_session_registry.py    # 브라우저 없는 디스크 직접 스캔 (Claude.app / Codex / Gemini·agy / Orca)
+│   ├── codex_queue_delivery.py    # Codex queue --resume 배달 + exec resume 로컬 CLI fallback
+│   ├── cloud_direct.py            # OpenAI Codex Cloud WebSocket 직결 클라이언트 (브라우저 0개)
 │   ├── secure_mcp.py              # 단일 클라이언트용 Stdio MCP 서버
-│   ├── agent_mesh_mcp.py          # 로컬 워크스페이스 에이전트용 Stdio MCP 서버 (bridge_list 포함)
+│   ├── agent_mesh_mcp.py          # 로컬 앱(Claude/Gemini/ChatGPT) 공용 Stdio MCP 서버 (libproc 검증)
 │   ├── claude_connector.py        # Claude Remote MCP 엔드포인트 핸들러 (/mcp/claude)
 │   ├── claude_peer.py             # Claude 피어 등록·발송·회신 관리
 │   ├── orca_bridge.py             # Orca CLI 터미널 제어 어댑터
@@ -187,6 +202,29 @@ ingress:
 - `bridge_manage`: 로컬 대상 등록·동기화·세션 교체(`rebind_claude`)·표시 이름 변경(`rename`)
 - `bridge_status` / `bridge_wait_for_reply`: 전달·응답 상태 조회
 - `bridge_receive_files`: 원격 에이전트가 업로드한 결과 파일 회수
+
+### 4-1. 3대 로컬 앱 직결 제어 (`scripts/bridge-ctl`)
+
+브라우저 폴링 데몬 없이 로컬 3대 앱(`Claude.app` · `Codex` · `Gemini/agy`)과 클라우드 양방향 세션을 필요에 따라 전환할 수 있습니다:
+
+```bash
+# 로컬 3대 앱 직결 전용 (worker 단일 프로세스, 포트·터널·브라우저 0개)
+./scripts/bridge-ctl on
+
+# 로컬 3대 앱 + Claude/Codex 클라우드 양방향 (worker + callback + tunnel + cloud-direct, 브라우저 0개)
+./scripts/bridge-ctl on --cloud
+
+# 디스크 세션 목록 1회 동기화 / 상태 확인 / 전체 중지
+./scripts/bridge-ctl sync
+./scripts/bridge-ctl status
+./scripts/bridge-ctl off
+```
+
+Codex CLI 로컬 stdio MCP 등록 예시:
+
+```bash
+codex mcp add agent-bridge -- python3 -B /absolute/path/to/claude-codex-orca-bridge/src/agent_mesh_mcp.py
+```
 
 ### 5. Claude Remote MCP 피어 등록 (선택)
 

@@ -42,4 +42,17 @@ LAUNCHD_PREFIX = os.environ.get("BRIDGE_LAUNCHD_PREFIX", "io.agentbridge").strip
 CLAUDE_CLI = executable("BRIDGE_CLAUDE_BIN", "claude")
 ORCA_CLI = executable("BRIDGE_ORCA_BIN", "orca")
 CODEX_CLI = executable("BRIDGE_CODEX_BIN", "codex")
+GEMINI_CLI = executable("BRIDGE_GEMINI_BIN", "agy")
 GIT_CLI = executable("BRIDGE_GIT_BIN", "git")
+
+_DEFAULT_TRUSTED_APPS = (
+    "/Applications/Claude.app/Contents/",
+    "/Applications/Gemini.app/Contents/",
+    "/Applications/ChatGPT.app/Contents/",
+)
+_EXTRA_TRUSTED_APPS = tuple(
+    item.strip()
+    for item in os.environ.get("BRIDGE_TRUSTED_APP_PREFIXES", "").split(",")
+    if item.strip()
+)
+TRUSTED_MACOS_APPS = tuple(dict.fromkeys(_DEFAULT_TRUSTED_APPS + _EXTRA_TRUSTED_APPS))

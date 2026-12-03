@@ -8,6 +8,7 @@ import subprocess
 import sys
 
 from agent_mesh import LOCAL_CLIENT, PROJECT, directory
+from bridge_settings import TRUSTED_MACOS_APPS
 from secure_bridge import BASE, ensure_state, refresh_agents, secret_file
 from secure_mcp import SEND, STATUS, WAIT, RECEIVE_FILES, respond
 
@@ -57,12 +58,58 @@ def handle(request, client):
     return {**response, "error": {"code": -32602, "message": "Unsupported messaging tool."}}
 
 
+TRUSTED_APPS = TRUSTED_MACOS_APPS
+
+
+def _proc_path(libproc, pid):
+    import ctypes
+
+    buf = ctypes.create_string_buffer(4096)
+    if libproc.proc_pidpath(pid, buf, ctypes.sizeof(buf)) <= 0:
+        return ""
+    return buf.value.decode("utf-8", "replace")
+
+
+def _proc_ppid(libproc, pid):
+    import ctypes
+    import struct
+
+    info = ctypes.create_string_buffer(136)  # struct proc_bsdinfo
+    if libproc.proc_pidinfo(pid, 3, 0, info, 136) != 136:  # PROC_PIDTBSDINFO
+        return 0
+    return struct.unpack_from("I", info.raw, 16)[0]  # pbi_ppid
+
+
+def launched_by_trusted_app(prefixes=TRUSTED_APPS):
+    """True only when an ancestor process executable is inside a trusted desktop app bundle.
+    Uses macOS libproc (no subprocess: app sandboxes forbid exec of ps). Fails closed."""
+    if sys.platform != "darwin":
+        return False
+    try:
+        import ctypes
+
+        libproc = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
+        pid = os.getppid()
+        for _ in range(8):
+            if pid <= 1:
+                return False
+            path = _proc_path(libproc, pid)
+            if any(path.startswith(prefix) for prefix in prefixes):
+                return True
+            pid = _proc_ppid(libproc, pid)
+        return False
+    except Exception:  # noqa: BLE001 - fail closed
+        return False
+
+
 def main():
     os.umask(0o077)
     common = ["git", "rev-parse", "--path-format=absolute", "--git-common-dir"]
     expected = subprocess.run(common, cwd=PROJECT, capture_output=True, text=True, timeout=5)
     current = subprocess.run(common, cwd=Path.cwd(), capture_output=True, text=True, timeout=5)
-    if expected.returncode or current.returncode or expected.stdout.strip() != current.stdout.strip():
+    in_project = not (expected.returncode or current.returncode
+                      or expected.stdout.strip() != current.stdout.strip())
+    if not in_project and not launched_by_trusted_app():
         return
     ensure_state()
     for line in sys.stdin:

@@ -1,0 +1,97 @@
+#!/usr/bin/env bash
+# bridge-ctl — Lightweight local + cloud bridge controller (zero browser / zero busy polling)
+# Usage:
+#   bridge-ctl on          # Local-only direct mode: single worker process (Claude.app / Codex / Gemini)
+#   bridge-ctl on --cloud  # Local + Cloud bidirectional mode: worker + callback + tunnel + cloud-direct
+#   bridge-ctl off         # Stop all bridge LaunchAgents immediately
+#   bridge-ctl sync        # One-shot disk scan for Claude.app / Codex / Gemini / Orca sessions
+#   bridge-ctl status      # Show active LaunchAgents and registered local/cloud sessions
+set -euo pipefail
+
+UID_NUM="$(id -u)"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+BRIDGE_DIR="${BRIDGE_DIR:-$(cd "$SCRIPT_DIR/../src" && pwd)}"
+LA_DIR="${BRIDGE_LAUNCHAGENTS_DIR:-$HOME/Library/LaunchAgents}"
+RETIRED_DIR="${BRIDGE_RETIRED_DIR:-$BRIDGE_DIR/retired-launchagents}"
+PREFIX="${BRIDGE_LAUNCHD_PREFIX:-io.agentbridge}"
+PYTHON="${BRIDGE_PYTHON:-$(command -v python3)}"
+
+cmd="${1:-status}"
+shift || true
+
+case "$cmd" in
+  on)
+    cloud=false
+    if [[ "${1:-}" == "--cloud" ]]; then
+      cloud=true
+    fi
+    "$PYTHON" -B "$BRIDGE_DIR/mac_session_registry.py" >/dev/null || true
+    launchctl enable "gui/$UID_NUM/$PREFIX.worker" 2>/dev/null || true
+    launchctl bootstrap "gui/$UID_NUM" "$LA_DIR/$PREFIX.worker.plist" 2>/dev/null || true
+    launchctl kickstart -p "gui/$UID_NUM/$PREFIX.worker"
+    if [[ "$cloud" == "true" ]]; then
+      for svc in callback tunnel cloud-direct; do
+        plist="$RETIRED_DIR/$PREFIX.$svc.plist"
+        [[ -f "$plist" ]] || plist="$LA_DIR/$PREFIX.$svc.plist"
+        if [[ -f "$plist" ]]; then
+          launchctl enable "gui/$UID_NUM/$PREFIX.$svc" 2>/dev/null || true
+          launchctl bootstrap "gui/$UID_NUM" "$plist" 2>/dev/null || true
+          launchctl kickstart -p "gui/$UID_NUM/$PREFIX.$svc"
+        fi
+      done
+      echo "[bridge-ctl] started (local + cloud bidirectional mode: worker + callback + tunnel + cloud-direct)"
+    else
+      echo "[bridge-ctl] started (local direct mode: single worker process, zero ports/tunnels/browsers)"
+    fi
+    ;;
+  off)
+    for label in $(launchctl list | awk -v p="$PREFIX." 'index($3, p) == 1 {print $3}'); do
+      launchctl bootout "gui/$UID_NUM/$label" 2>/dev/null || true
+      launchctl disable "gui/$UID_NUM/$label" 2>/dev/null || true
+    done
+    echo "[bridge-ctl] stopped all $PREFIX.* services"
+    ;;
+  sync)
+    "$PYTHON" -B "$BRIDGE_DIR/mac_session_registry.py"
+    ;;
+  status)
+    echo "=== LaunchAgents ($PREFIX.*) ==="
+    launchctl list | grep -F "$PREFIX." || echo "(no active bridge daemons)"
+    echo "=== Registered Direct Sessions (Claude / Codex / Gemini) ==="
+    BRIDGE_DIR="$BRIDGE_DIR" "$PYTHON" - <<'PY'
+import json, os, pathlib
+
+base = pathlib.Path(os.environ["BRIDGE_DIR"])
+worker_path = base / "worker.json"
+if not worker_path.is_file():
+    print("(worker.json not configured yet)")
+    raise SystemExit(0)
+
+w = json.loads(worker_path.read_text())
+targets = w.get("targets", {})
+groups = [
+    ("Claude.app (claude-app)", lambda v: v.get("transport") == "claude-app" and v.get("available")),
+    ("Gemini.app / agy (gemini-app)", lambda v: v.get("transport") == "gemini-app" and v.get("available")),
+    ("Codex Local (codex-desktop/local)", lambda v: v.get("transport") == "codex-desktop" and v.get("host", "local") == "local" and v.get("available")),
+    ("Claude Cloud (claude)", lambda v: v.get("transport") == "claude"),
+    ("Codex Cloud (codex-desktop/durable)", lambda v: v.get("transport") == "codex-desktop" and v.get("host") == "durable" and v.get("available")),
+]
+for label, pred in groups:
+    items = [(k, v) for k, v in sorted(targets.items()) if pred(v)]
+    print(f"[{label}] {len(items)}")
+    for k, v in items[:8]:
+        print(f"  {k}: {v.get('display_name')} ({v.get('cwd') or v.get('host') or 'cloud'})")
+    if len(items) > 8:
+        print(f"  ... +{len(items) - 8} more")
+
+status_path = base / "cloud-direct-status.json"
+if status_path.is_file():
+    cd = json.loads(status_path.read_text())
+    print(f"[Codex cloud-direct] state={cd.get('state')} catalog_count={cd.get('catalog_count')} reason={cd.get('reason')}")
+PY
+    ;;
+  *)
+    echo "Usage: bridge-ctl {on [--cloud]|off|sync|status}" >&2
+    exit 1
+    ;;
+esac

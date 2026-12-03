@@ -36,7 +36,7 @@ from codex_desktop_delivery import ADMIN_ALIAS, ADMIN_THREAD, DesktopUnavailable
 from bridge_usage import claude_usage, gpt_usage
 from bridge_message import claude_prompt, normalize_message
 from bridge import LIMIT, REQUEST_ID, put
-from bridge_settings import CLAUDE_CLI, CLAUDE_PEER_ALIAS, CODEX_ENVIRONMENTS
+from bridge_settings import CLAUDE_CLI, CLAUDE_PEER_ALIAS, CODEX_ENVIRONMENTS, GEMINI_CLI, PROJECT_DIR
 from mcp_server import session_id
 
 BASE = Path(__file__).resolve().parent
@@ -177,7 +177,90 @@ def origin(value):
     return value.rstrip("/")
 
 
+_WORKER_WAKE = None
+_UUID_RE = re.compile(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}")
+
+
+def _cli_env():
+    """Ensure LaunchAgent / minimal environments still find local CLI toolchains."""
+    env = os.environ.copy()
+    home = str(Path.home())
+    extra = [
+        f"{home}/.local/bin",
+        "/opt/homebrew/bin",
+        "/opt/homebrew/sbin",
+        "/usr/local/bin",
+    ]
+    current = [p for p in env.get("PATH", "/usr/bin:/bin:/usr/sbin:/sbin").split(":") if p]
+    env["PATH"] = ":".join([p for p in extra if p not in current] + current)
+    env.setdefault("HOME", home)
+    return env
+
+
+def _spawn_cli_reply(rid, token, cmd, cwd, *, stdin_text=None, timeout=300):
+    """Run a local CLI (--resume) in background and store stdout directly as the bridge reply."""
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        cwd=cwd,
+        env=_cli_env(),
+        start_new_session=True,
+    )
+
+    def _collect():
+        try:
+            out, _ = proc.communicate(input=stdin_text, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            out, _ = proc.communicate()
+        except OSError:
+            return
+        reply = (out or "").strip()
+        if not token or not reply:
+            return
+        encoded = reply.encode("utf-8")
+        if len(encoded) > LIMIT:
+            reply = encoded[:LIMIT].decode("utf-8", "ignore")
+        try:
+            receive(rid, token, "orca", reply)
+        except (OSError, sqlite3.Error, ValueError):
+            return
+        if _WORKER_WAKE is not None:
+            _WORKER_WAKE(None)
+
+    threading.Thread(target=_collect, name=f"cli-reply-{rid[:8]}", daemon=True).start()
+
+
 def forward(rid, target, label, message, token, config, *, completion=False, forward_by_reply=False, allow_forward=False):
+    if target["transport"] == "claude-app":
+        prompt = message if completion else f"[Bridge from {label}]\n{message}"
+        cwd = Path(target.get("cwd") or PROJECT_DIR)
+        if not cwd.is_dir():
+            cwd = PROJECT_DIR if PROJECT_DIR.is_dir() else BASE
+        _spawn_cli_reply(
+            rid,
+            None if completion else token,
+            [CLAUDE_CLI, "-p", "--resume", target["id"]],
+            cwd,
+            stdin_text=prompt,
+        )
+        return "input_accepted"
+    if target["transport"] == "gemini-app":
+        prompt = message if completion else f"[Bridge from {label}]\n{message}"
+        cwd = Path(target.get("cwd") or PROJECT_DIR)
+        if not cwd.is_dir():
+            cwd = PROJECT_DIR if PROJECT_DIR.is_dir() else BASE
+        _spawn_cli_reply(
+            rid,
+            None if completion else token,
+            [GEMINI_CLI, "--resume", target["id"], "--print", prompt, "--output-format", "text", "--disable-slash-commands"],
+            cwd,
+            stdin_text=None,
+        )
+        return "input_accepted"
     if target["transport"] == "claude":
         prompt = message if completion else claude_prompt(
             origin(config["https_origin"]), rid, token, message,
@@ -216,6 +299,18 @@ def forward(rid, target, label, message, token, config, *, completion=False, for
 
 
 def check_target(target, config):
+    if target["transport"] == "claude-app":
+        return (
+            not (target.get("mac_auto_managed") and target.get("available") is False)
+            and bool(_UUID_RE.fullmatch(str(target.get("id", ""))))
+            and (Path(CLAUDE_CLI).is_file() or bool(os.environ.get("BRIDGE_CLAUDE_BIN")))
+        )
+    if target["transport"] == "gemini-app":
+        return (
+            not (target.get("mac_auto_managed") and target.get("available") is False)
+            and bool(_UUID_RE.fullmatch(str(target.get("id", ""))))
+            and (Path(GEMINI_CLI).is_file() or bool(os.environ.get("BRIDGE_GEMINI_BIN")))
+        )
     if target["transport"] == "claude":
         return session_id(target["id"]) == target["id"] and bool(origin(config["https_origin"]))
     if target["transport"] != "orca" or not target.get("incarnation"):
@@ -247,6 +342,15 @@ def dispatch_desktop(rid, client, target, key, message, created, destination, cl
     if time.time() - created > TTL:
         publish(rid, client, target, "reply_expired", key)
         return
+    if destination.get("mac_auto_managed"):
+        import codex_queue_delivery
+
+        state = codex_queue_delivery.deliver(bridge_api, rid, destination, created)
+        if state == "steered_desktop":
+            publish(rid, client, target, "delivered", key, receipt="turn_steer", reply_pending=True)
+        else:
+            publish(rid, client, target, state, key, reply_pending=state == "queued_desktop")
+        return state
     host = destination.get("host", "local")
     expires = time.time() + CLOUD_REPLY_TTL if host == "durable" else created + TTL
     if return_only and host == "local":
@@ -420,7 +524,9 @@ def process(path, config, envelope=None):
                           or data.get("delegation_return_of") or data.get("paired_directory_of")
                           or data.get("no_reply") is True or default_claude_one_way)
         transport = destination["transport"]
-        if transport == "orca" and destination.get("host"):
+        if transport in ("orca-chat", "claude-app", "gemini-app"):
+            transport = "orca"
+        if transport == "orca" and destination.get("host") not in (None, "local"):
             transport = "orca-remote"
         token = None if completion else register_reply(rid, transport, data["message"])
         state = forward(rid, destination, client_config["label"], data["message"], token, config,
@@ -942,8 +1048,10 @@ def main():
         ensure_state()
         with (ROOT / "worker.lock").open("a") as lock, request_wakeup() as (wait_for_request, notify_ready), \
                 ThreadPoolExecutor(max_workers=MAX_CONCURRENT_DESTINATIONS) as executor:
+            global _WORKER_WAKE
+            _WORKER_WAKE = notify_ready
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            print("Secure worker ready", flush=True)
+            print("Secure worker ready (Claude · Codex · Gemini direct mode, zero polling)", flush=True)
             Thread(target=remote_orca_mail.watch, args=(bridge_api,), name="paired-orca-mail", daemon=True).start()
             next_scan = 0
             next_heartbeat = 0
@@ -969,7 +1077,7 @@ def main():
                 claude_peer.notify_returns(bridge_api, config)
                 codex_delegation.notify(bridge_api, config)
                 codex_outbound.notify(bridge_api, config)
-                wait_for_request(2)
+                wait_for_request(2 if (inflight or deferred) else 60)
 
 
 if __name__ == "__main__":
