@@ -59,6 +59,8 @@ TOOLS = [
                 "reply_to": {"type": "string", "description": "Registered Claude cloud alias to automatically push the recipient's reply back to."},
                 "no_reply": {"type": "boolean", "description": "Deliver plain body without allocating a reply lease."},
                 "expect_reply": {"type": "boolean", "description": "Attach the compact reply callback envelope when targeting a Claude session."},
+                "model": {"type": "string", "description": "Optional model override (or 'model:effort'). Omit unless requested by the user."},
+                "effort": {"type": "string", "description": "Optional reasoning effort override (minimal|low|medium|high|xhigh|max). Default is 'medium'; set only when requested by the user."},
             }, "required": ["target", "message"], "additionalProperties": False,
         },
         "annotations": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False},
@@ -111,7 +113,7 @@ def handle(bridge, bearer, raw):
                     raise ValueError("list_agents accepts no arguments.")
                 data = {"agents": directory(bridge)}
             elif params.get("name") == "send_to_agent":
-                if not {"target", "message"} <= set(args) <= {"target", "message", "nonce", "reply_to", "no_reply", "expect_reply"}:
+                if not {"target", "message"} <= set(args) <= {"target", "message", "nonce", "reply_to", "no_reply", "expect_reply", "model", "effort"}:
                     raise ValueError("Invalid send_to_agent arguments.")
                 for flag in ("no_reply", "expect_reply"):
                     if type(args.get(flag, False)) is not bool:
@@ -138,6 +140,7 @@ def handle(bridge, bearer, raw):
                     data = claude_peer.queue_message(
                         bridge, bearer, args.get("nonce", uuid.uuid4().hex),
                         text, args["target"], roster=True, return_alias=reply_to, no_reply=no_reply, expect_reply=expect_reply,
+                        model=args.get("model"), effort=args.get("effort"),
                     )
             else:
                 raise ValueError("Unknown MCP tool.")

@@ -10,15 +10,28 @@ import uuid
 from pathlib import Path
 
 from bridge import put
-from agent_mesh import LOCAL_CLIENT, directory
+from agent_mesh import LOCAL_CLIENT, PROJECT, directory
+from cloud_roster import sync_connector_targets
 from mcp_server import session_id, result_tool
+from model_prefs import (
+    get_defaults,
+    normalize_provider,
+    normalize_spawn_provider,
+    parse_model_effort,
+    update_defaults,
+    update_target_prefs,
+)
 from secure_bridge import ALIAS, BASE, REQUEST_ID, ROOT, ensure_state, load, mac, secret_file, verify
 
-TTL = 120
+TTL = 180
 UUID_RE = re.compile(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}")
 SESSION_TRANSPORTS = ("claude", "claude-app", "gemini-app", "codex-local", "codex-cloud", "orca-chat")
 ACTIONS = {
     "list": set(),
+    "get_defaults": set(),
+    "set_defaults": set(),
+    "set_session_prefs": {"alias"},
+    "spawn_session": {"provider"},
     "sync_all": set(),
     "sync_orca": set(),
     "list_orca": set(),
@@ -34,21 +47,33 @@ ACTIONS = {
     "enable_orca": {"alias"},
 }
 OPTIONAL_ARGS = {
-    "add_session": {"display_name", "cwd"},
+    "add_session": {"display_name", "cwd", "model", "effort"},
+    "set_defaults": {"effort", "model", "provider"},
+    "set_session_prefs": {"model", "effort"},
+    "spawn_session": {"alias", "display_name", "model", "effort", "prompt", "cwd", "orca_agent", "surface"},
 }
 ADMIN_TOOL = {
     "name": "bridge_manage",
-    "description": "List bridge destinations or add, remove, rename, rebind, and sync Claude, Codex, Gemini, and Orca sessions.",
+    "description": (
+        "List bridge destinations, spawn standalone CLI/Cloud/Orca sessions, or manage global default "
+        "('medium' effort by default) and per-session model/effort preferences. Change effort/defaults ONLY when requested by the user."
+    ),
     "inputSchema": {
         "type": "object",
         "properties": {
             "action": {"enum": list(ACTIONS)},
             "alias": {"type": "string"},
             "transport": {"enum": list(SESSION_TRANSPORTS)},
+            "provider": {"type": "string", "description": "Provider for spawn_session (claude|codex|gemini|claude-cloud|codex-cloud|orca) or set_defaults (claude|codex|gemini|orca)."},
             "id": {"type": "string", "maxLength": 240},
             "session_id": {"type": "string"},
             "display_name": {"type": "string", "minLength": 1, "maxLength": 120},
             "cwd": {"type": "string", "maxLength": 512},
+            "model": {"type": "string", "maxLength": 120, "description": "Optional model ID (or 'model:effort', or 'default' to clear override)."},
+            "effort": {"type": "string", "description": "Optional reasoning effort (minimal|low|medium|high|xhigh|max, or 'default' to clear override). Default is 'medium'."},
+            "prompt": {"type": "string", "maxLength": 8000},
+            "orca_agent": {"enum": ["antigravity", "claude", "codex"]},
+            "surface": {"enum": ["chat", "terminal"]},
             "identifier": {"type": "string", "maxLength": 240},
         },
         "required": ["action"],
@@ -59,7 +84,7 @@ ADMIN_TOOL = {
 RESULT_TOOL = result_tool("bridge_manage_result", "Get the result of this client's local management request.")
 
 
-READ_ACTIONS = {"list", "list_orca", "diagnose_orca"}
+READ_ACTIONS = {"list", "get_defaults", "list_orca", "diagnose_orca"}
 
 
 def admin_path(kind, request_id):
@@ -77,11 +102,12 @@ def _clean_display_name(value):
     return cleaned
 
 
-def _build_session_destination(transport, raw_id, display_name=None, cwd=None):
+def _build_session_destination(transport, raw_id, display_name=None, cwd=None, model=None, effort=None):
     if transport not in SESSION_TRANSPORTS:
         raise ValueError("Unsupported session transport.")
     if not isinstance(raw_id, str) or not raw_id.strip():
         raise ValueError("Session ID is required.")
+    parsed_model, parsed_effort = parse_model_effort(model, effort)
     sid = raw_id.strip()
     if transport == "claude":
         dest = {"transport": "claude", "id": session_id(sid)}
@@ -96,11 +122,11 @@ def _build_session_destination(transport, raw_id, display_name=None, cwd=None):
     elif transport == "codex-local":
         if not UUID_RE.fullmatch(sid):
             raise ValueError("codex-local requires a UUID thread ID.")
-        dest = {"transport": "codex-desktop", "host": "local", "id": sid, "provider": "codex", "mac_auto_managed": True, "delivery_path": "codex_queue_resume", "available": True}
+        dest = {"transport": "codex-desktop", "host": "local", "id": sid, "provider": "codex", "delivery_path": "codex_queue_resume", "available": True}
     elif transport == "codex-cloud":
         if not UUID_RE.fullmatch(sid):
             raise ValueError("codex-cloud requires a UUID thread ID.")
-        dest = {"transport": "codex-desktop", "host": "durable", "id": sid, "provider": "codex", "mac_auto_managed": True, "cloud_live": True, "delivery_path": "cloud_direct_queue", "available": True}
+        dest = {"transport": "codex-desktop", "host": "durable", "id": sid, "provider": "codex", "cloud_live": True, "delivery_path": "cloud_direct_queue", "available": True}
     elif transport == "orca-chat":
         if not sid.startswith("orca_session_id:"):
             sid = "orca_session_id:" + sid
@@ -118,6 +144,10 @@ def _build_session_destination(transport, raw_id, display_name=None, cwd=None):
             raise ValueError("Invalid cwd path.")
         if cwd.strip():
             dest["cwd"] = cwd.strip()
+    if parsed_model:
+        dest["model"] = parsed_model
+    if parsed_effort:
+        dest["effort"] = parsed_effort
     return dest
 
 
@@ -132,14 +162,39 @@ def validate(arguments):
     if not (required <= set(arguments) <= allowed):
         raise ValueError("Invalid management action or arguments.")
     alias = arguments.get("alias")
-    if "alias" in arguments and (not isinstance(alias, str) or not ALIAS.fullmatch(alias)):
+    if "alias" in arguments and alias is not None and (not isinstance(alias, str) or not ALIAS.fullmatch(alias)):
         raise ValueError("Invalid destination alias.")
     if action in {"add_claude", "rebind_claude"}:
         session_id(arguments["session_id"])
     if action == "rename":
         _clean_display_name(arguments.get("display_name"))
     if action == "add_session":
-        _build_session_destination(arguments["transport"], arguments["id"], arguments.get("display_name"), arguments.get("cwd"))
+        _build_session_destination(
+            arguments["transport"], arguments["id"], arguments.get("display_name"),
+            arguments.get("cwd"), arguments.get("model"), arguments.get("effort"),
+        )
+    if action == "set_defaults":
+        if not any(k in arguments for k in ("effort", "model")):
+            raise ValueError("set_defaults requires at least 'effort' or 'model'.")
+        if "provider" in arguments and arguments["provider"] is not None:
+            normalize_provider(arguments["provider"])
+        parse_model_effort(arguments.get("model"), arguments.get("effort"), allow_clear=True)
+    if action == "set_session_prefs":
+        if not any(k in arguments for k in ("effort", "model")):
+            raise ValueError("set_session_prefs requires at least 'effort' or 'model'.")
+        parse_model_effort(arguments.get("model"), arguments.get("effort"), allow_clear=True)
+    if action == "spawn_session":
+        normalize_spawn_provider(arguments["provider"])
+        parse_model_effort(arguments.get("model"), arguments.get("effort"))
+        if "display_name" in arguments and arguments["display_name"] is not None:
+            _clean_display_name(arguments["display_name"])
+        if "prompt" in arguments and arguments["prompt"] is not None:
+            if not isinstance(arguments["prompt"], str) or len(arguments["prompt"]) > 8000:
+                raise ValueError("Invalid initial prompt.")
+        if "orca_agent" in arguments and arguments["orca_agent"] not in {"antigravity", "claude", "codex"}:
+            raise ValueError("Invalid orca_agent.")
+        if "surface" in arguments and arguments["surface"] not in {"chat", "terminal"}:
+            raise ValueError("Invalid surface.")
     if "identifier" in arguments:
         identifier = arguments["identifier"]
         if not isinstance(identifier, str) or not identifier.strip() or len(identifier) > 240:
@@ -168,7 +223,8 @@ def queue(arguments, client):
 
     if hasattr(_sb, "wake_worker"):
         _sb.wake_worker()
-    deadline = time.monotonic() + 5
+    wait_s = 30 if arguments.get("action") == "spawn_session" else 5
+    deadline = time.monotonic() + wait_s
     while time.monotonic() < deadline:
         current = result(rid, client)
         if current["state"] != "pending_mac":
@@ -177,17 +233,76 @@ def queue(arguments, client):
     return {"request_id": rid, "state": "pending_mac"}
 
 
-def changes(worker, client, arguments, orca_commands=None):
+def changes(worker, client, arguments, orca_commands=None, *, pre_spawned=None):
     validate(arguments)
     action, alias = arguments["action"], arguments.get("alias")
     targets = worker["targets"]
     policy = worker["clients"][client["id"]]
+    if action == "get_defaults":
+        return {"defaults": get_defaults(worker)}
+    if action == "set_defaults":
+        updated = update_defaults(
+            worker,
+            effort=arguments.get("effort"),
+            model=arguments.get("model"),
+            provider=arguments.get("provider"),
+        )
+        return {"defaults": updated}
+    if action == "set_session_prefs":
+        if alias not in targets:
+            raise ValueError("Unknown destination alias.")
+        prefs = update_target_prefs(targets[alias], model=arguments.get("model"), effort=arguments.get("effort"))
+        return {"alias": alias, **prefs}
+    if action == "spawn_session":
+        if pre_spawned is None:
+            import session_spawner
+
+            pre_spawned = session_spawner.spawn_session(
+                worker,
+                arguments["provider"],
+                alias=alias,
+                display_name=arguments.get("display_name"),
+                model=arguments.get("model"),
+                effort=arguments.get("effort"),
+                prompt=arguments.get("prompt"),
+                cwd=arguments.get("cwd"),
+                orca_agent=arguments.get("orca_agent", "antigravity"),
+                surface=arguments.get("surface", "chat"),
+                default_cwd=PROJECT,
+                base_dir=BASE,
+            )
+        chosen_alias = pre_spawned["alias"]
+        destination = pre_spawned["destination"]
+        targets[chosen_alias] = destination
+        worker["roster_exclusions"] = [a for a in worker.get("roster_exclusions", []) if a != chosen_alias]
+        worker["codex_discovery_exclusions"] = [a for a in worker.get("codex_discovery_exclusions", []) if a != chosen_alias]
+        for cid in (client["id"], "codex", LOCAL_CLIENT):
+            if cid in worker["clients"] and chosen_alias not in worker["clients"][cid]["allow"]:
+                worker["clients"][cid]["allow"].append(chosen_alias)
+        if chosen_alias not in client["allow"]:
+            client["allow"].append(chosen_alias)
+        if destination.get("display_name"):
+            worker.setdefault("claude_connector_roster_names", {})[chosen_alias] = destination["display_name"]
+        sync_connector_targets(worker)
+        return {
+            "alias": chosen_alias,
+            "transport": destination["transport"],
+            "id": destination["id"],
+            "display_name": destination.get("display_name"),
+            "effective_model": pre_spawned.get("effective_model"),
+            "effective_effort": pre_spawned.get("effective_effort"),
+            **({"initial_reply": pre_spawned["initial_reply"]} if pre_spawned.get("initial_reply") else {}),
+            **({"url": pre_spawned["url"]} if pre_spawned.get("url") else {}),
+        }
     if action == "list":
         return {
+            "defaults": get_defaults(worker),
             "recipients": directory(worker, set(policy["allow"]) & set(client["allow"])),
             "targets": [{"alias": name, "transport": target["transport"], "destination": target["id"],
                          "allowed": name in policy["allow"],
-                         **({"display_name": target["display_name"]} if target.get("display_name") else {})} for name, target in sorted(targets.items())],
+                         **({"display_name": target["display_name"]} if target.get("display_name") else {}),
+                         **({"model": target["model"]} if target.get("model") else {}),
+                         **({"effort": target["effort"]} if target.get("effort") else {})} for name, target in sorted(targets.items())],
             "orca_excluded_handles": worker.get("orca_excluded_handles", []),
         }
     if action == "sync_all":
@@ -213,7 +328,8 @@ def changes(worker, client, arguments, orca_commands=None):
         return {"alias": alias, "transport": "claude", "id": targets[alias]["id"]}
     if action == "add_session":
         destination = _build_session_destination(
-            arguments["transport"], arguments["id"], arguments.get("display_name"), arguments.get("cwd")
+            arguments["transport"], arguments["id"], arguments.get("display_name"),
+            arguments.get("cwd"), arguments.get("model"), arguments.get("effort"),
         )
         targets[alias] = destination
         worker["roster_exclusions"] = [a for a in worker.get("roster_exclusions", []) if a != alias]
@@ -225,7 +341,15 @@ def changes(worker, client, arguments, orca_commands=None):
             client["allow"].append(alias)
         if destination.get("display_name"):
             worker.setdefault("claude_connector_roster_names", {})[alias] = destination["display_name"]
-        return {"alias": alias, "transport": destination["transport"], "id": destination["id"], "display_name": destination.get("display_name")}
+        sync_connector_targets(worker)
+        return {
+            "alias": alias,
+            "transport": destination["transport"],
+            "id": destination["id"],
+            "display_name": destination.get("display_name"),
+            **({"model": destination["model"]} if destination.get("model") else {}),
+            **({"effort": destination["effort"]} if destination.get("effort") else {}),
+        }
     if action == "rename":
         if alias not in targets:
             raise ValueError("Unknown destination alias.")
@@ -312,6 +436,34 @@ def run_pending(worker_path):
         try:
             envelope = load(path)
             client_id = envelope["data"]["client"]
+            pre_spawned = None
+            pre_spawn_err = None
+            if envelope.get("data", {}).get("arguments", {}).get("action") == "spawn_session":
+                try:
+                    snap_worker = secret_file(worker_path)
+                    snap_policy = snap_worker["clients"][client_id]
+                    snap_data = verify(envelope, snap_policy["key"])
+                    if snap_data["request_id"] == rid and 0 <= time.time() - snap_data["created"] <= TTL and snap_policy.get("manage_destinations") is True:
+                        validate(snap_data["arguments"])
+                        import session_spawner
+
+                        sargs = snap_data["arguments"]
+                        pre_spawned = session_spawner.spawn_session(
+                            snap_worker,
+                            sargs["provider"],
+                            alias=sargs.get("alias"),
+                            display_name=sargs.get("display_name"),
+                            model=sargs.get("model"),
+                            effort=sargs.get("effort"),
+                            prompt=sargs.get("prompt"),
+                            cwd=sargs.get("cwd"),
+                            orca_agent=sargs.get("orca_agent", "antigravity"),
+                            surface=sargs.get("surface", "chat"),
+                            default_cwd=PROJECT,
+                            base_dir=BASE,
+                        )
+                except Exception as exc:  # noqa: BLE001
+                    pre_spawn_err = str(exc)
             with (ROOT / "enrollment.lock").open("a") as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX)
                 worker = secret_file(worker_path)
@@ -325,7 +477,9 @@ def run_pending(worker_path):
                 response = {"request_id": rid, "client": client_id, "state": "denied"}
                 if policy.get("manage_destinations") is True and client["id"] == client_id and client["key"] == policy["key"]:
                     try:
-                        payload = changes(worker, client, data["arguments"])
+                        if pre_spawn_err is not None:
+                            raise RuntimeError(pre_spawn_err)
+                        payload = changes(worker, client, data["arguments"], pre_spawned=pre_spawned)
                         if data["arguments"]["action"] not in READ_ACTIONS and data["arguments"]["action"] != "sync_all":
                             put(worker_path, worker)
                             for fname in ("client.json", "agent-client.json"):

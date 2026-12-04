@@ -35,7 +35,16 @@ All local agents share the `agent-bridge` Stdio MCP server:
    - `bridge_send(target="ephemeral-gemini", message="...")`
    - `bridge_send(target="ephemeral-orca", message="...")`
 
-4. **Add, rename, remove, or sync sessions (`bridge_manage`)**:
+4. **Spawn standalone CLI / Cloud / Orca sessions & manage model/effort (`bridge_manage`)**:
+   - **Reasoning Effort Policy**:
+     - The global default reasoning effort is **`medium`** (`minimal | low | medium | high | xhigh | max` supported; `"model:effort"` shorthand like `"gpt-5.4:high"` is also accepted).
+     - Do **not** change `effort` or global `defaults` on your own. **Only when the user explicitly requests a change**, either:
+       1. Override **just that session/turn** (`spawn_session`, `set_session_prefs`, or `bridge_send` with `model` / `effort`; pass `"default"` to clear a session override), OR
+       2. Update **the global default setting itself** (`bridge_manage(action="set_defaults", effort="high")` or per-provider `provider="claude|codex|gemini|orca", model="..."`).
+   - **Spawn persistent sessions without Orca (standalone CLI) or on Cloud/Orca**:
+     - `bridge_manage(action="spawn_session", provider="claude|codex|gemini|claude-cloud|codex-cloud|orca", alias="...", display_name="...", cwd="...", prompt="...")`
+     - `claude`, `codex`, and `gemini` (`agy`) create standalone local CLI sessions directly without Orca and can be resumed via `bridge_send`.
+   - `bridge_manage(action="get_defaults")` / `set_defaults` / `set_session_prefs`
    - `bridge_manage(action="sync_all")`
    - `bridge_manage(action="add_session", alias="...", transport="claude|claude-app|gemini-app|codex-local|codex-cloud|orca-chat", id="...", display_name="...", cwd="...")`
    - `bridge_manage(action="rename", alias="...", display_name="...")`
@@ -69,9 +78,12 @@ All local agents share the `agent-bridge` Stdio MCP server:
 bridge-ctl on                                          # Local 4-app direct mode (single worker, 0 ports/tunnels/browsers)
 bridge-ctl on --cloud                                  # Local + Cloud bidirectional mode (worker+callback+tunnel+cloud-direct)
 bridge-ctl status | sync | off | list [filter]
+bridge-ctl defaults [show | set --effort <level> [--provider <p> --model <id>]]
+bridge-ctl spawn <claude|codex|gemini|claude-cloud|codex-cloud|orca> [--alias ..] [--name ..] [--model ..] [--effort ..] [--cwd ..] [--prompt ..]
+bridge-ctl set-prefs <alias> [--model <id|default>] [--effort <level|default>]
 bridge-ctl add <alias> <transport> <id> [name] [cwd]
 bridge-ctl rename <alias> <new_name>
 bridge-ctl remove <alias>
-bridge-ctl launch-orca <antigravity|claude|codex> [worktree] [prompt]
-bridge-ctl run-once <claude|codex|gemini|orca> "<prompt>" [cwd]
+bridge-ctl launch-orca <antigravity|claude|codex> [worktree] [prompt] [--model ..] [--effort ..]
+bridge-ctl run-once <claude|codex|gemini|orca> "<prompt>" [cwd] [--model ..] [--effort ..]
 ```

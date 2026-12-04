@@ -324,7 +324,9 @@ def reconcile(config, observations, archived, now):
 
         for e_alias, e_dest in EPHEMERAL_TARGETS.items():
             if e_alias not in excluded:
-                targets[e_alias] = dict(e_dest)
+                prior_e = targets.get(e_alias, {})
+                preserved = {k: prior_e[k] for k in ("model", "effort") if k in prior_e}
+                targets[e_alias] = {**e_dest, **preserved}
                 for policy in config["clients"].values():
                     if e_alias not in policy["allow"]:
                         policy["allow"] = sorted(set(policy["allow"]) | {e_alias})

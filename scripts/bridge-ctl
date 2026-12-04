@@ -101,6 +101,8 @@ status_path = base / "cloud-direct-status.json"
 if status_path.is_file():
     cd = json.loads(status_path.read_text())
     print(f"[Codex cloud-direct] state={cd.get('state')} catalog_count={cd.get('catalog_count')} reason={cd.get('reason')}")
+defaults = w.get("defaults") or {"effort": "medium", "models": {}, "efforts": {}}
+print(f"[Global defaults] effort={defaults.get('effort', 'medium')} models={defaults.get('models', {})} efforts={defaults.get('efforts', {})}")
 PY
     ;;
   list)
@@ -111,7 +113,7 @@ w = json.loads((pathlib.Path(os.environ["BRIDGE_DIR"]) / "worker.json").read_tex
 for alias, v in sorted(w.get("targets", {}).items()):
     if v.get("available") is False:
         continue
-    line = f"{alias}\t{v.get('transport')}\t{v.get('host') or '-'}\t{v.get('display_name') or ''}\t{v.get('id')}"
+    line = f"{alias}\t{v.get('transport')}\t{v.get('host') or '-'}\t{v.get('display_name') or ''}\tmodel={v.get('model') or 'default'}\teffort={v.get('effort') or 'default'}\t{v.get('id')}"
     if not f or f in line.lower():
         print(line)
 PY
@@ -200,30 +202,204 @@ with (sb.ROOT / "enrollment.lock").open("a") as lock:
 print(json.dumps(res, ensure_ascii=False))
 PY
     ;;
+  defaults)
+    BRIDGE_DIR="$BRIDGE_DIR" "$PYTHON" -B - "$@" <<'PY'
+import fcntl, json, os, sys
+sys.path.insert(0, os.environ["BRIDGE_DIR"])
+import model_prefs as mp, secure_bridge as sb
+
+argv = sys.argv[1:]
+sub = argv[0] if argv and not argv[0].startswith("--") else "show"
+if argv and not argv[0].startswith("--"):
+    argv = argv[1:]
+if sub == "show" and not argv:
+    w = sb.secret_file(sb.BASE / "worker.json")
+    print(json.dumps(mp.get_defaults(w), ensure_ascii=False))
+    sys.exit(0)
+if sub != "set" and argv:
+    sub = "set"
+if sub != "set":
+    raise SystemExit("Usage: bridge-ctl defaults [show | set [--effort <minimal|low|medium|high|xhigh|max|default>] [--model <id|default>] [--provider <claude|codex|gemini|orca>]]")
+effort = model = provider = None
+i = 0
+while i < len(argv):
+    a = argv[i]
+    if a == "--effort" and i + 1 < len(argv):
+        effort = argv[i + 1]; i += 2
+    elif a == "--model" and i + 1 < len(argv):
+        model = argv[i + 1]; i += 2
+    elif a == "--provider" and i + 1 < len(argv):
+        provider = argv[i + 1]; i += 2
+    else:
+        raise SystemExit(f"Unknown option: {a}")
+sb.ensure_state()
+with (sb.ROOT / "enrollment.lock").open("a") as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    wpath = sb.BASE / "worker.json"
+    worker = sb.secret_file(wpath)
+    updated = mp.update_defaults(worker, effort=effort, model=model, provider=provider)
+    sb.put(wpath, worker)
+print(json.dumps({"defaults": updated}, ensure_ascii=False))
+PY
+    ;;
+  set-prefs)
+    if [[ $# -lt 1 ]]; then
+      echo "Usage: bridge-ctl set-prefs <alias> [--model <id|default>] [--effort <minimal|low|medium|high|xhigh|max|default>]" >&2
+      exit 1
+    fi
+    BRIDGE_DIR="$BRIDGE_DIR" "$PYTHON" -B - "$@" <<'PY'
+import fcntl, json, os, sys
+sys.path.insert(0, os.environ["BRIDGE_DIR"])
+import bridge_admin as ba, secure_bridge as sb
+
+alias = sys.argv[1]
+argv = sys.argv[2:]
+args = {"action": "set_session_prefs", "alias": alias}
+i = 0
+while i < len(argv):
+    a = argv[i]
+    if a == "--model" and i + 1 < len(argv):
+        args["model"] = argv[i + 1]; i += 2
+    elif a == "--effort" and i + 1 < len(argv):
+        args["effort"] = argv[i + 1]; i += 2
+    else:
+        raise SystemExit(f"Unknown option: {a}")
+sb.ensure_state()
+with (sb.ROOT / "enrollment.lock").open("a") as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    wpath = sb.BASE / "worker.json"
+    worker = sb.secret_file(wpath)
+    client = sb.secret_file(sb.BASE / "client.json")
+    res = ba.changes(worker, client, args)
+    sb.put(wpath, worker)
+print(json.dumps(res, ensure_ascii=False))
+PY
+    ;;
+  spawn)
+    if [[ $# -lt 1 ]]; then
+      echo "Usage: bridge-ctl spawn <claude|codex|gemini|claude-cloud|codex-cloud|orca> [--alias <alias>] [--name <title>] [--model <id>] [--effort <level>] [--cwd <dir>] [--prompt <text>] [--agent <antigravity|claude|codex>] [--surface <chat|terminal>]" >&2
+      exit 1
+    fi
+    BRIDGE_DIR="$BRIDGE_DIR" "$PYTHON" -B - "$@" <<'PY'
+import fcntl, json, os, sys
+sys.path.insert(0, os.environ["BRIDGE_DIR"])
+import agent_mesh as am, bridge_admin as ba, secure_bridge as sb, session_spawner as ss
+
+provider = sys.argv[1]
+argv = sys.argv[2:]
+args = {"action": "spawn_session", "provider": provider}
+i = 0
+while i < len(argv):
+    a = argv[i]
+    if a == "--alias" and i + 1 < len(argv):
+        args["alias"] = argv[i + 1]; i += 2
+    elif a in ("--name", "--title") and i + 1 < len(argv):
+        args["display_name"] = argv[i + 1]; i += 2
+    elif a == "--model" and i + 1 < len(argv):
+        args["model"] = argv[i + 1]; i += 2
+    elif a == "--effort" and i + 1 < len(argv):
+        args["effort"] = argv[i + 1]; i += 2
+    elif a == "--cwd" and i + 1 < len(argv):
+        args["cwd"] = argv[i + 1]; i += 2
+    elif a == "--prompt" and i + 1 < len(argv):
+        args["prompt"] = argv[i + 1]; i += 2
+    elif a == "--agent" and i + 1 < len(argv):
+        args["orca_agent"] = argv[i + 1]; i += 2
+    elif a == "--surface" and i + 1 < len(argv):
+        args["surface"] = argv[i + 1]; i += 2
+    else:
+        raise SystemExit(f"Unknown option: {a}")
+ba.validate(args)
+sb.ensure_state()
+snap = sb.secret_file(sb.BASE / "worker.json")
+spawned = ss.spawn_session(
+    snap,
+    args["provider"],
+    alias=args.get("alias"),
+    display_name=args.get("display_name"),
+    model=args.get("model"),
+    effort=args.get("effort"),
+    prompt=args.get("prompt"),
+    cwd=args.get("cwd"),
+    orca_agent=args.get("orca_agent", "antigravity"),
+    surface=args.get("surface", "chat"),
+    default_cwd=am.PROJECT,
+    base_dir=sb.BASE,
+)
+with (sb.ROOT / "enrollment.lock").open("a") as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    wpath = sb.BASE / "worker.json"
+    worker = sb.secret_file(wpath)
+    client = sb.secret_file(sb.BASE / "client.json")
+    res = ba.changes(worker, client, args, pre_spawned=spawned)
+    sb.put(wpath, worker)
+    for fname in ("client.json", "agent-client.json"):
+        p = sb.BASE / fname
+        if p.is_file():
+            c = sb.secret_file(p)
+            c["allow"] = worker["clients"][c["id"]]["allow"]
+            sb.put(p, c)
+print(json.dumps(res, ensure_ascii=False))
+PY
+    ;;
   launch-orca)
-    agent="${1:-antigravity}"
-    worktree="${2:-active}"
-    prompt="${3:-Session initialized and standing by.}"
-    orca agent launch --agent "$agent" --surface chat --worktree "$worktree" --prompt "$prompt" --json
+    BRIDGE_DIR="$BRIDGE_DIR" "$PYTHON" -B - "$@" <<'PY'
+import os, subprocess, sys
+sys.path.insert(0, os.environ["BRIDGE_DIR"])
+import model_prefs as mp, secure_bridge as sb
+
+argv = sys.argv[1:]
+pos = []
+model = effort = None
+i = 0
+while i < len(argv):
+    a = argv[i]
+    if a == "--model" and i + 1 < len(argv):
+        model = argv[i + 1]; i += 2
+    elif a == "--effort" and i + 1 < len(argv):
+        effort = argv[i + 1]; i += 2
+    else:
+        pos.append(a); i += 1
+agent = pos[0] if len(pos) >= 1 else "antigravity"
+worktree = pos[1] if len(pos) >= 2 else "active"
+prompt = pos[2] if len(pos) >= 3 else "Session initialized and standing by."
+w = sb.secret_file(sb.BASE / "worker.json")
+prefs = mp.resolve_prefs(w, None, provider=agent, model=model, effort=effort)
+flags = mp.orca_launch_args(agent, prefs["model"], prefs["effort"], force_effort=bool(model or effort))
+subprocess.run(["orca", "agent", "launch", "--agent", agent, "--surface", "chat", "--worktree", worktree, "--prompt", prompt, *flags, "--json"], check=True)
+PY
     sleep 1
     "$PYTHON" -B "$BRIDGE_DIR/mac_session_registry.py"
     ;;
   run-once)
     if [[ $# -lt 2 ]]; then
-      echo "Usage: bridge-ctl run-once <claude|codex|gemini|orca> <prompt> [cwd]" >&2
+      echo "Usage: bridge-ctl run-once <claude|codex|gemini|orca> <prompt> [cwd] [--model <id>] [--effort <level>]" >&2
       exit 1
     fi
     BRIDGE_DIR="$BRIDGE_DIR" "$PYTHON" -B - "$@" <<'PY'
 import os, sys
 sys.path.insert(0, os.environ["BRIDGE_DIR"])
-import ephemeral_runner as er
+import ephemeral_runner as er, secure_bridge as sb
 provider, prompt = sys.argv[1], sys.argv[2]
-cwd = sys.argv[3] if len(sys.argv) >= 4 else None
-print(er.run_ephemeral(provider, prompt, cwd=cwd))
+argv = sys.argv[3:]
+cwd = model = effort = None
+i = 0
+while i < len(argv):
+    a = argv[i]
+    if a == "--model" and i + 1 < len(argv):
+        model = argv[i + 1]; i += 2
+    elif a == "--effort" and i + 1 < len(argv):
+        effort = argv[i + 1]; i += 2
+    elif cwd is None and not a.startswith("--"):
+        cwd = a; i += 1
+    else:
+        raise SystemExit(f"Unknown option: {a}")
+cfg = sb.secret_file(sb.BASE / "worker.json")
+print(er.run_ephemeral(provider, prompt, cwd=cwd, model=model, effort=effort, config=cfg))
 PY
     ;;
   *)
-    echo "Usage: bridge-ctl {on [--cloud]|off|sync|status|list [filter]|add <alias> <transport> <id> [name] [cwd]|remove <alias>|rename <alias> <name>|launch-orca <agent> [worktree] [prompt]|run-once <claude|codex|gemini|orca> <prompt> [cwd]}" >&2
+    echo "Usage: bridge-ctl {on [--cloud]|off|sync|status|list [filter]|defaults [show|set ...]|spawn <provider> [opts]|set-prefs <alias> [opts]|add <alias> <transport> <id> [name] [cwd]|remove <alias>|rename <alias> <name>|launch-orca <agent> [worktree] [prompt] [--model ..] [--effort ..]|run-once <claude|codex|gemini|orca> <prompt> [cwd] [--model ..] [--effort ..]}" >&2
     exit 1
     ;;
 esac

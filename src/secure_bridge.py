@@ -249,7 +249,9 @@ def _spawn_cli_reply(rid, token, cmd, cwd, *, stdin_text=None, timeout=300):
     threading.Thread(target=_collect, name=f"cli-reply-{rid[:8]}", daemon=True).start()
 
 
-def forward(rid, target, label, message, token, config, *, completion=False, forward_by_reply=False, allow_forward=False):
+def forward(rid, target, label, message, token, config, *, completion=False, forward_by_reply=False, allow_forward=False, model=None, effort=None):
+    from model_prefs import claude_cli_args, gemini_cli_args, parse_model_effort, resolve_prefs
+
     if target["transport"] == "ephemeral":
         import ephemeral_runner
 
@@ -258,10 +260,19 @@ def forward(rid, target, label, message, token, config, *, completion=False, for
         cwd = Path(target.get("cwd") or PROJECT_DIR)
         if not cwd.is_dir():
             cwd = PROJECT_DIR if PROJECT_DIR.is_dir() else BASE
+        prefs = resolve_prefs(config, target, provider=provider, model=model, effort=effort)
 
         def _run_ephemeral():
             try:
-                reply = ephemeral_runner.run_ephemeral(provider, prompt, cwd=cwd, env=_cli_env())
+                reply = ephemeral_runner.run_ephemeral(
+                    provider,
+                    prompt,
+                    cwd=cwd,
+                    env=_cli_env(),
+                    model=prefs["model"],
+                    effort=prefs["effort"],
+                    config=config,
+                )
             except Exception:  # noqa: BLE001
                 return
             if not completion and token and reply:
@@ -280,10 +291,11 @@ def forward(rid, target, label, message, token, config, *, completion=False, for
         cwd = Path(target.get("cwd") or PROJECT_DIR)
         if not cwd.is_dir():
             cwd = PROJECT_DIR if PROJECT_DIR.is_dir() else BASE
+        prefs = resolve_prefs(config, target, provider="claude", model=model, effort=effort)
         _spawn_cli_reply(
             rid,
             None if completion else token,
-            [CLAUDE_CLI, "-p", "--resume", target["id"]],
+            [CLAUDE_CLI, "-p", "--resume", target["id"], *claude_cli_args(prefs["model"], prefs["effort"])],
             cwd,
             stdin_text=prompt,
         )
@@ -293,10 +305,11 @@ def forward(rid, target, label, message, token, config, *, completion=False, for
         cwd = Path(target.get("cwd") or PROJECT_DIR)
         if not cwd.is_dir():
             cwd = PROJECT_DIR if PROJECT_DIR.is_dir() else BASE
+        prefs = resolve_prefs(config, target, provider="gemini", model=model, effort=effort)
         _spawn_cli_reply(
             rid,
             None if completion else token,
-            [GEMINI_CLI, "--resume", target["id"], "--print", prompt, "--output-format", "text", "--disable-slash-commands"],
+            [GEMINI_CLI, "--resume", target["id"], *gemini_cli_args(prefs["model"], prefs["effort"]), "--print", prompt, "--output-format", "text", "--disable-slash-commands"],
             cwd,
             stdin_text=None,
         )
@@ -307,7 +320,9 @@ def forward(rid, target, label, message, token, config, *, completion=False, for
             via_reply=forward_by_reply, allow_forward=allow_forward,
         )
         cli = CLAUDE_CLI
-        result = subprocess.run([cli, "-p", "--cloud", session_id(target["id"]), "--output-format", "json"],
+        req_model, req_effort = parse_model_effort(model, effort)
+        extra_claude = claude_cli_args(req_model or target.get("model"), req_effort or target.get("effort"))
+        result = subprocess.run([cli, "-p", "--cloud", session_id(target["id"]), *extra_claude, "--output-format", "json"],
                                 input=prompt, text=True, capture_output=True, cwd=BASE, timeout=45)
         receipt = json.loads(result.stdout)
         if receipt.get("ok") is False:
@@ -383,15 +398,17 @@ def wake_desktop(rid, destination):
 
 
 def dispatch_desktop(rid, client, target, key, message, created, destination, cloud_ready=False, return_only=False,
-                     *, direct_notification=False, continuation=False):
+                     *, direct_notification=False, continuation=False, model=None, effort=None, config=None):
     if time.time() - created > TTL:
         publish(rid, client, target, "reply_expired", key)
         return
-    if destination.get("mac_auto_managed"):
+    if destination.get("mac_auto_managed") or destination.get("delivery_path") in {"codex_queue_resume", "cloud_direct_queue"}:
         import codex_queue_delivery
 
         one_way = bool(return_only or direct_notification)
-        state = codex_queue_delivery.deliver(bridge_api, rid, destination, created, no_reply=one_way)
+        state = codex_queue_delivery.deliver(
+            bridge_api, rid, destination, created, no_reply=one_way, model=model, effort=effort, config=config
+        )
         if state == "steered_desktop":
             publish(rid, client, target, "notification_delivered" if one_way else "delivered", key,
                     receipt="turn_steer", reply_pending=not one_way)
@@ -549,7 +566,8 @@ def process(path, config, envelope=None):
             return dispatch_desktop(rid, client, target, key, data["message"], data["created"], destination,
                                     cloud_ready, return_only,
                                     direct_notification=bool(data.get("delegation_return_of") or data.get("no_reply") is True),
-                                    continuation=bool(vice_return))
+                                    continuation=bool(vice_return),
+                                    model=data.get("model"), effort=data.get("effort"), config=config)
         allowed = destination is not None and check_target(destination, config)
     except (ValueError, KeyError, RuntimeError, OSError, subprocess.TimeoutExpired):
         allowed = False
@@ -580,7 +598,8 @@ def process(path, config, envelope=None):
         token = None if completion else register_reply(rid, transport, data["message"])
         state = forward(rid, destination, client_config["label"], data["message"], token, config,
                         completion=completion, forward_by_reply=bool(data.get("forward_to")),
-                        allow_forward=bool(data.get("allow_forward")))
+                        allow_forward=bool(data.get("allow_forward")),
+                        model=data.get("model"), effort=data.get("effort"))
         if completion and state == "input_accepted":
             state = "delivered"
     except (RuntimeError, ValueError, OSError, subprocess.TimeoutExpired):

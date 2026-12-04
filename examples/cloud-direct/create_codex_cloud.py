@@ -30,7 +30,7 @@ def load_codex_headers():
     return {"Authorization": f"Bearer {token}", "ChatGPT-Account-Id": account, "X-OpenAI-Product-Sku": "codex"}
 
 
-async def create_thread(title, prompt, cwd):
+async def create_thread(title, prompt, cwd, *, model=None, effort="medium"):
     from websockets.asyncio.client import connect
 
     headers = load_codex_headers()
@@ -51,16 +51,26 @@ async def create_thread(title, prompt, cwd):
 
         await call("initialize", {"clientInfo": {"name": "claude_codex_orca_bridge", "version": "1.0.0"}, "capabilities": {"experimentalApi": True}})
         await ws.send(json.dumps({"method": "initialized"}))
-        res = await call("thread/start", {"cwd": cwd, "ephemeral": False})
+        start_params = {"cwd": cwd, "ephemeral": False}
+        if model:
+            start_params["model"] = model
+        if effort:
+            start_params["config"] = {"model_reasoning_effort": effort}
+        res = await call("thread/start", start_params)
         tid = res["thread"]["id"]
         if title:
             await call("thread/name/set", {"threadId": tid, "name": title})
         if prompt:
-            await call("turn/start", {
+            turn_params = {
                 "threadId": tid,
                 "clientUserMessageId": str(uuid.uuid4()),
                 "input": [{"type": "text", "text": prompt, "text_elements": []}],
-            })
+            }
+            if model:
+                turn_params["model"] = model
+            if effort:
+                turn_params["effort"] = effort
+            await call("turn/start", turn_params)
         return tid
 
 
@@ -69,9 +79,11 @@ def main():
     p.add_argument("--title", default="Codex Cloud Session")
     p.add_argument("--prompt", default="")
     p.add_argument("--cwd", default="/workspace")
+    p.add_argument("--model", default=None)
+    p.add_argument("--effort", default="medium")
     args = p.parse_args()
-    tid = asyncio.run(create_thread(args.title, args.prompt, args.cwd))
-    print(json.dumps({"thread_id": tid, "title": args.title}, ensure_ascii=False))
+    tid = asyncio.run(create_thread(args.title, args.prompt, args.cwd, model=args.model, effort=args.effort))
+    print(json.dumps({"thread_id": tid, "title": args.title, "effective_model": args.model, "effective_effort": args.effort}, ensure_ascii=False))
 
 
 if __name__ == "__main__":

@@ -140,10 +140,12 @@ if __name__ == "__main__":
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("request_id")
+    parser.add_argument("--thread", default=None)
     parser.add_argument("--reply", action="store_true")
     args = parser.parse_args()
     try:
-        response = access(bridge, args.request_id, os.environ.get("CODEX_THREAD_ID"),
+        thread_id = args.thread or os.environ.get("CODEX_THREAD_ID")
+        response = access(bridge, args.request_id, thread_id,
                           sys.stdin.read(bridge.LIMIT + 1) if args.reply else None)
     except (KeyError, TypeError, ValueError, OSError, sqlite3.Error):
         print(json.dumps({"error": "This request is unavailable for the current Codex chat."}))

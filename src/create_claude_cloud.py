@@ -17,6 +17,7 @@ from bridge import LIMIT
 from bridge_message import normalize_message
 from cloud_roster import sync_connector_targets
 from mcp_server import session_id
+from model_prefs import claude_cli_args, parse_model_effort, resolve_prefs
 import secure_bridge as bridge
 
 
@@ -56,7 +57,7 @@ def alias_for(identity):
     return "claude-cloud-" + hashlib.sha256(identity.encode()).hexdigest()[:16]
 
 
-def register(identity, title, *, source=SOURCE):
+def register(identity, title, *, source=SOURCE, model=None, effort=None):
     bridge.ensure_state()
     with (bridge.ROOT / "enrollment.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -71,7 +72,12 @@ def register(identity, title, *, source=SOURCE):
         if (not existing and alias in targets) or alias in config.get("roster_exclusions", []):
             raise ValueError("The generated alias is unavailable.")
         if not existing:
-            targets[alias] = {"transport": "claude", "id": identity, "display_name": title, "source": source}
+            entry = {"transport": "claude", "id": identity, "display_name": title, "source": source}
+            if model:
+                entry["model"] = model
+            if effort:
+                entry["effort"] = effort
+            targets[alias] = entry
         clients = []
         for filename in ("client.json", "agent-client.json"):
             client_path = bridge.BASE / filename
@@ -91,15 +97,27 @@ def register(identity, title, *, source=SOURCE):
     return alias
 
 
-def create(project, title, prompt):
-    result = subprocess.run([CLAUDE_CLI, "-p", "--cloud", "--output-format", "json", "--name", title],
-                            cwd=project, input=prompt, check=False, capture_output=True, text=True, timeout=90)
+def create(project, title, prompt, *, model=None, effort=None):
+    explicit_model, explicit_effort = parse_model_effort(model, effort)
+    try:
+        cfg = bridge.secret_file(bridge.BASE / "worker.json")
+    except Exception:  # noqa: BLE001
+        cfg = {}
+    prefs = resolve_prefs(cfg, None, provider="claude", model=explicit_model, effort=explicit_effort)
+    cmd = [CLAUDE_CLI, "-p", "--cloud", "--output-format", "json", "--name", title, *claude_cli_args(prefs["model"], prefs["effort"])]
+    result = subprocess.run(cmd, cwd=project, input=prompt, check=False, capture_output=True, text=True, timeout=90)
     identity, url = receipt(result.stdout, result.returncode)
     try:
-        alias = register(identity, title)
+        alias = register(identity, title, model=explicit_model, effort=explicit_effort)
     except (ValueError, OSError, KeyError) as error:
         return {"state": "created_unregistered", "url": url, "error": str(error)}
-    return {"state": "registered", "alias": alias, "url": url}
+    return {
+        "state": "registered",
+        "alias": alias,
+        "url": url,
+        "effective_model": prefs["model"],
+        "effective_effort": prefs["provider_effort"],
+    }
 
 
 def active_checkout():
@@ -110,6 +128,8 @@ def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--title", required=True)
+    parser.add_argument("--model", default=None)
+    parser.add_argument("--effort", default=None)
     args = parser.parse_args()
     title = args.title.strip()
     if not title or len(title) > 80 or not title.isprintable():
@@ -117,7 +137,7 @@ def main():
     project = active_checkout()
     prompt = normalize_message(sys.stdin.read(LIMIT + 1))
     bridge.validate_message(prompt)
-    return create(project, title, prompt)
+    return create(project, title, prompt, model=args.model, effort=args.effort)
 
 
 if __name__ == "__main__":

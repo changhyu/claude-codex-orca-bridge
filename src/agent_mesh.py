@@ -136,7 +136,9 @@ def directory(config, allowed, *, include_host=False):
     return [
         {"alias": alias, "transport": item["transport"],
          **({"host": item["host"]} if include_host and item.get("host") else {}),
-         **({"display_name": title} if (title := item.get("display_name") or roster_names.get(alias)) else {})}
+         **({"display_name": title} if (title := item.get("display_name") or roster_names.get(alias)) else {}),
+         **({"model": item["model"]} if item.get("model") else {}),
+         **({"effort": item["effort"]} if item.get("effort") else {})}
         for alias, item in sorted(config["targets"].items()) if alias in allowed
     ]
 

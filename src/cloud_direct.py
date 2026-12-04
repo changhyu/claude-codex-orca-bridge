@@ -229,7 +229,15 @@ async def deliver(client, rid):
         is_return = bool(data.get("vice_return_of") or data.get("completion_of"))
         one_way = is_no_reply or is_return
         ticket = cloud_inbox.issue_turn_lease(bridge, rid, target["id"], expires, can_reply=not one_way)
-        notice = mailbox_notice(rid, "durable", return_only=is_return, cloud_ticket=ticket, no_reply=is_no_reply)
+        notice = mailbox_notice(
+            rid,
+            "durable",
+            return_only=is_return,
+            cloud_ticket=ticket,
+            no_reply=is_no_reply,
+            continuation=bool(data.get("vice_return_of")),
+            inline_body=data.get("message"),
+        )
         if status == "notLoaded":
             await client.call("thread/resume", {"threadId": target["id"], "excludeTurns": True})
         turn_params = {
@@ -237,6 +245,15 @@ async def deliver(client, rid):
             "clientUserMessageId": str(uuid.UUID(hex=rid)),
             "input": [{"type": "text", "text": notice, "text_elements": []}],
         }
+        if not one_way:
+            from model_prefs import map_effort_for_provider, parse_model_effort
+            req_model, req_effort = parse_model_effort(data.get("model"), data.get("effort"))
+            eff_model = req_model or target.get("model")
+            eff_effort = req_effort or target.get("effort")
+            if eff_model:
+                turn_params["model"] = eff_model
+            if eff_effort:
+                turn_params["effort"] = map_effort_for_provider("codex", eff_effort)
         try:
             await client.call("turn/start", turn_params)
         except RpcError as err:

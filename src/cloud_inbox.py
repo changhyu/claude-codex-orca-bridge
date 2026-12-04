@@ -181,9 +181,19 @@ def issue_turn_lease(bridge, rid, thread, expires, *, can_reply):
     return token
 
 
+def _extract_bearer(authorization):
+    if not isinstance(authorization, str):
+        return None
+    stripped = authorization.strip().strip("\"'")
+    if stripped[:7].lower() != "bearer ":
+        return None
+    return stripped[7:].strip().strip("\"'").rstrip(".,;)")
+
+
 def active_turn_access(bridge, rid, method, token, body):
     from codex_outbound import eligible
 
+    token = token.strip().strip("\"'").rstrip(".,;)") if isinstance(token, str) else ""
     if not bridge.TOKEN.fullmatch(token):
         raise PermissionError("Invalid cloud inbox authorization.")
     with bridge.database("callback") as conn:
@@ -232,8 +242,9 @@ def access(bridge, method, path, authorization, body):
     if not match or method not in {"GET", "POST"}:
         raise PermissionError("Cloud inbox authorization required.")
     rid = match[1]
-    if authorization.startswith("Bearer "):
-        return active_turn_access(bridge, rid, method, authorization.removeprefix("Bearer "), body)
+    bearer_tok = _extract_bearer(authorization)
+    if bearer_tok is not None:
+        return active_turn_access(bridge, rid, method, bearer_tok, body)
     now = time.time()
     config = bridge.secret_file(bridge.BASE / "worker.json")
     destination = config["targets"].get(VICE_ALIAS, {})
@@ -271,15 +282,18 @@ def dispatch_from_turn(bridge, path, authorization, body):
     import json
 
     match = DISPATCH_PATH.fullmatch(path)
-    if not match or not authorization.startswith("Bearer "):
+    tok = _extract_bearer(authorization)
+    if not match or not tok:
         raise PermissionError("Cloud inbox authorization required.")
     rid = match[1]
-    token = authorization.removeprefix("Bearer ")
+    token = tok
     if not bridge.TOKEN.fullmatch(token):
         raise PermissionError("Invalid cloud inbox authorization.")
     payload = json.loads(body.decode("utf-8"))
-    if not isinstance(payload, dict) or not {"target", "message"} <= set(payload) <= {"target", "message", "no_reply"}:
+    if not isinstance(payload, dict) or not {"target", "message"} <= set(payload) <= {"target", "message", "no_reply", "model", "effort"}:
         raise ValueError("Expected JSON with target and message.")
+    from model_prefs import parse_model_effort
+    req_model, req_effort = parse_model_effort(payload.get("model"), payload.get("effort"))
     target_alias = payload["target"]
     msg_body = normalize_message(payload["message"])
     no_reply = payload.get("no_reply", False)
@@ -340,6 +354,10 @@ def dispatch_from_turn(bridge, path, authorization, body):
             "transport": "codex-desktop",
             "host": "durable",
         }
+    if req_model:
+        req_data["model"] = req_model
+    if req_effort:
+        req_data["effort"] = req_effort
     save_once(bridge, child_rid, req_data, codex_client["key"])
     if hasattr(bridge, "wake_worker"):
         bridge.wake_worker()

@@ -17,6 +17,7 @@ from orca_reply_return import select_caller, status as callback_status
 from bridge_message import normalize_message
 from bridge_admin import ADMIN_TOOL, RESULT_TOOL, queue as queue_management, result as management_result
 from mcp_server import respond as rpc, result_tool
+from model_prefs import parse_model_effort
 from secure_bridge import ALIAS, ensure_state, load, location, mac, secret_file, validate_message, verify
 
 SEND = {
@@ -37,6 +38,8 @@ SEND = {
                        "no_reply": {"type": "boolean", "description": "Deliver plain body without allocating a reply token or callback header."},
                        "expect_reply": {"type": "boolean", "description": "Attach the compact reply callback header so the recipient can POST a direct reply."},
                        "allow_forward": {"type": "boolean", "description": "Include a one-hop delegation proof line in the fallback reply envelope."},
+                       "model": {"type": "string", "description": "Optional model override for this turn (or 'model:effort'). Omit to use session/global default."},
+                       "effort": {"type": "string", "description": "Optional reasoning effort override for this turn (minimal|low|medium|high|xhigh|max). Default is 'medium'; set only when requested by the user."},
                        "reply_to": {"type": "string"}, "forward_to": {"type": "string"}},
         "required": ["target", "message"], "additionalProperties": False,
     },
@@ -102,8 +105,9 @@ def call(name, args, client):
                 or type(args.get("include_content", False)) is not bool):
             raise ValueError("Invalid result file arguments.")
         return bridge_return_files.receive(bridge_api, args["request_id"], client, args.get("include_content", False))
-    if name == SEND["name"] and {"target", "message"} <= args.keys() <= {"target", "message", "reply_to", "forward_to", "attachments", "receive_files", "no_reply", "expect_reply", "allow_forward"}:
+    if name == SEND["name"] and {"target", "message"} <= args.keys() <= {"target", "message", "reply_to", "forward_to", "attachments", "receive_files", "no_reply", "expect_reply", "allow_forward", "model", "effort"}:
         alias, message = args["target"], args["message"]
+        req_model, req_effort = parse_model_effort(args.get("model"), args.get("effort"))
         if not isinstance(alias, str) or not ALIAS.fullmatch(alias) or alias not in client["allow"]:
             raise ValueError("Target alias is not configured for this client.")
         message = normalize_message(message)
@@ -139,7 +143,9 @@ def call(name, args, client):
                 "created": time.time(), "destination": bridge_api.destination_identity(destination),
                 **({"no_reply": True} if no_reply else {}),
                 **({"expect_reply": True} if (expect_reply or "reply_to" in args) and not no_reply else {}),
-                **({"allow_forward": True} if allow_forward and not no_reply else {})}
+                **({"allow_forward": True} if allow_forward and not no_reply else {}),
+                **({"model": req_model} if req_model else {}),
+                **({"effort": req_effort} if req_effort else {})}
         if signed_cloud_return:
             data["signed_vice_return"] = True
             cloud_inbox.save_once(bridge_api, rid, data, client["key"])

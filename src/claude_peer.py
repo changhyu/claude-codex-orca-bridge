@@ -85,7 +85,9 @@ def send(bridge, bearer, data):
                          return_to_sender=push)
 
 
-def queue_message(bridge, bearer, nonce, value, target, *, roster, return_to_sender=False, return_alias=None, no_reply=False, expect_reply=False):
+def queue_message(bridge, bearer, nonce, value, target, *, roster, return_to_sender=False, return_alias=None, no_reply=False, expect_reply=False, model=None, effort=None):
+    from model_prefs import parse_model_effort
+    req_model, req_effort = parse_model_effort(model, effort)
     if not isinstance(nonce, str):
         raise ValueError("Invalid nonce.")
     if not re.fullmatch(r"[0-9a-f]{32}", nonce):
@@ -160,6 +162,10 @@ def queue_message(bridge, bearer, nonce, value, target, *, roster, return_to_sen
             request["no_reply"] = True
         elif expect_reply or return_to_sender:
             request["expect_reply"] = True
+        if req_model:
+            request["model"] = req_model
+        if req_effort:
+            request["effort"] = req_effort
         path = bridge.location("requests", request_id)
         conn.execute("INSERT INTO outbound VALUES (?, ?, ?, ?)", (request_id, stored_nonce, digest, now))
         # The queue and audit also carry a stable ID, so an ambiguous retry cannot deliver twice.

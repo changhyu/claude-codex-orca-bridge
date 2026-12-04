@@ -9,6 +9,7 @@ import subprocess
 import tempfile
 
 from bridge_settings import CLAUDE_CLI, CODEX_CLI, GEMINI_CLI, ORCA_CLI, PROJECT_DIR
+from model_prefs import claude_cli_args, codex_cli_args, gemini_cli_args, resolve_prefs
 
 PROVIDERS = ("claude", "codex", "gemini", "orca")
 UUID_RE = re.compile(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}")
@@ -68,17 +69,32 @@ def _default_env(env=None):
     return merged
 
 
-def run_ephemeral(provider, prompt, *, cwd=None, timeout=300, env=None):
+def run_ephemeral(
+    provider,
+    prompt,
+    *,
+    cwd=None,
+    timeout=300,
+    env=None,
+    orca_agent="claude",
+    model=None,
+    effort=None,
+    config=None,
+):
     if provider not in PROVIDERS:
         raise ValueError(f"Unsupported ephemeral provider: {provider}")
     work_dir = Path(cwd) if cwd else PROJECT_DIR
     if not work_dir.is_dir():
         work_dir = Path.home()
     proc_env = _default_env(env)
+    inner_prov = ("gemini" if orca_agent in {"antigravity", "agy", "gemini"} else orca_agent) if provider == "orca" else provider
+    prefs = resolve_prefs(config or {}, None, provider=inner_prov, model=model, effort=effort)
+    eff_model = prefs["model"]
+    eff_effort = prefs["effort"]
 
     if provider == "claude":
         res = subprocess.run(
-            [CLAUDE_CLI, "-p", "--no-session-persistence"],
+            [CLAUDE_CLI, "-p", "--no-session-persistence", *claude_cli_args(eff_model, eff_effort)],
             input=prompt,
             text=True,
             cwd=work_dir,
@@ -95,7 +111,7 @@ def run_ephemeral(provider, prompt, *, cwd=None, timeout=300, env=None):
         os.close(fd)
         try:
             res = subprocess.run(
-                [CODEX_CLI, "exec", "--ephemeral", "--skip-git-repo-check", "-o", out_file, "-"],
+                [CODEX_CLI, "exec", "--ephemeral", "--skip-git-repo-check", *codex_cli_args(eff_model, eff_effort), "-o", out_file, "-"],
                 input=prompt,
                 text=True,
                 cwd=work_dir,
@@ -116,7 +132,7 @@ def run_ephemeral(provider, prompt, *, cwd=None, timeout=300, env=None):
         cid = None
         try:
             res = subprocess.run(
-                [GEMINI_CLI, "--print", prompt, "--output-format", "json", "--disable-slash-commands"],
+                [GEMINI_CLI, *gemini_cli_args(eff_model, eff_effort), "--print", prompt, "--output-format", "json", "--disable-slash-commands"],
                 text=True,
                 cwd=work_dir,
                 env=proc_env,
@@ -157,9 +173,12 @@ def run_ephemeral(provider, prompt, *, cwd=None, timeout=300, env=None):
         os.close(fd_in)
         os.close(fd_out)
         Path(in_file).write_text(prompt, encoding="utf-8")
-        shell_cmd = (
-            f"{shlex.quote(CLAUDE_CLI)} -p --no-session-persistence < {shlex.quote(in_file)} > {shlex.quote(out_file)}; exit"
-        )
+        if inner_prov == "codex":
+            inner_args = " ".join(shlex.quote(a) for a in [CODEX_CLI, "exec", "--ephemeral", "--skip-git-repo-check", *codex_cli_args(eff_model, eff_effort), "-o", out_file, "-"])
+            shell_cmd = f"{inner_args} < {shlex.quote(in_file)}; exit"
+        else:
+            inner_args = " ".join(shlex.quote(a) for a in [CLAUDE_CLI, "-p", "--no-session-persistence", *claude_cli_args(eff_model, eff_effort)])
+            shell_cmd = f"{inner_args} < {shlex.quote(in_file)} > {shlex.quote(out_file)}; exit"
         handle = None
         try:
             created = subprocess.run(

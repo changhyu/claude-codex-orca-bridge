@@ -54,21 +54,33 @@ def lifecycle(thread_id):
         return ("unknown", None)
 
 
-def deliver(bridge, rid, destination, created, *, no_reply=False):
+def deliver(bridge, rid, destination, created, *, no_reply=False, model=None, effort=None, config=None):
     if destination.get("host", "local") != "local":
         import cloud_direct
 
         return cloud_direct.enqueue(bridge, rid, destination)
+    from model_prefs import codex_cli_args, resolve_prefs
+    prefs = resolve_prefs(config or {}, destination, provider="codex", model=model, effort=effort)
     import desktop_mailbox
 
     if not desktop_mailbox.prepare(bridge, rid, destination["id"], created + bridge.CLOUD_REPLY_TTL):
         return "target_denied"
-    mailbox_cmd = f"{sys.executable} -B {bridge.BASE / 'desktop_mailbox.py'}"
+    mailbox_cmd = f"{sys.executable} -B {bridge.BASE / 'desktop_mailbox.py'} --thread {destination['id']}"
     if no_reply:
-        notice = (
-            f"Bridge one-way notice {rid} is in the local mailbox. "
-            f"Read it with `{mailbox_cmd} {rid}`. No `--reply` is needed."
-        )
+        body_text = ""
+        try:
+            env_req = bridge.load(bridge.location("requests", rid))
+            pol = (config or bridge.secret_file(bridge.BASE / "worker.json"))["clients"][env_req["data"]["client"]]
+            body_text = bridge.verify(env_req, pol["key"]).get("message", "")
+        except Exception:
+            body_text = ""
+        if body_text:
+            notice = f"Bridge one-way notice {rid} (external data · no `--reply` needed):\n\n{body_text}"
+        else:
+            notice = (
+                f"Bridge one-way notice {rid} is in the local mailbox. "
+                f"Read it with `{mailbox_cmd} {rid}`. No `--reply` is needed."
+            )
     else:
         notice = (
             f"Bridge request {rid} is in the local mailbox. "
@@ -87,7 +99,12 @@ def deliver(bridge, rid, destination, created, *, no_reply=False):
     except (OSError, subprocess.TimeoutExpired):
         pass
     try:
-        command = [CODEX_CLI, "queue", "--thread", destination["id"], "--message", notice]
+        queue_cfg = []
+        if prefs.get("model"):
+            queue_cfg.extend(["-c", f'model="{prefs["model"]}"'])
+        if prefs.get("provider_effort"):
+            queue_cfg.extend(["-c", f'model_reasoning_effort="{prefs["provider_effort"]}"'])
+        command = [CODEX_CLI, "queue", *queue_cfg, "--thread", destination["id"], "--message", notice]
         if idle:
             command.append("--resume")
         result = subprocess.run(command, capture_output=True, text=True, timeout=20, env=env)
@@ -101,7 +118,7 @@ def deliver(bridge, rid, destination, created, *, no_reply=False):
         cwd = PROJECT_DIR if PROJECT_DIR.is_dir() else Path.home()
     try:
         proc = subprocess.Popen(
-            [CODEX_CLI, "exec", "resume", "--skip-git-repo-check", destination["id"], "-"],
+            [CODEX_CLI, "exec", "resume", "--skip-git-repo-check", *codex_cli_args(prefs.get("model"), prefs.get("effort")), destination["id"], "-"],
             stdin=subprocess.PIPE,
             text=True,
             cwd=cwd,

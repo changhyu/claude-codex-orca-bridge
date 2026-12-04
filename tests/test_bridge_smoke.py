@@ -637,7 +637,10 @@ class BridgeSmokeTest(unittest.TestCase):
 
             self.assertEqual(state, "queued_desktop")
             self.assertEqual(len(popen_calls), 1)
-            self.assertEqual(popen_calls[0][1:5], ["exec", "resume", "--skip-git-repo-check", tid])
+            self.assertEqual(
+                popen_calls[0][1:7],
+                ["exec", "resume", "--skip-git-repo-check", "-c", 'model_reasoning_effort="medium"', tid],
+            )
             with secure_bridge.database("callback") as con:
                 desktop_mailbox.setup(con)
                 row = con.execute("SELECT thread FROM desktop_mailbox WHERE id=?", (rid,)).fetchone()
@@ -1052,6 +1055,144 @@ class BridgeSmokeTest(unittest.TestCase):
                 self.assertTrue(ret_env["no_reply"])
                 self.assertIn("CODEX-TO-CLAUDE-PONG", ret_env["message"])
                 self.assertTrue(orca_reply_return.valid_completion(ret_env, codex_dest))
+
+    def test_codex_cloud_inline_notice_and_punctuation_tolerant_bearer(self):
+        import cloud_inbox
+        import codex_desktop_delivery
+        import desktop_mailbox
+        import secure_bridge
+
+        rid = "b" * 32
+        tid = "88888888-9999-aaaa-bbbb-cccccccccccc"
+        ticket = secrets.token_hex(32)
+        inline = codex_desktop_delivery.mailbox_notice(
+            rid,
+            "durable",
+            cloud_ticket=ticket,
+            no_reply=True,
+            inline_body="Urgent scope correction: task 1 cancelled.",
+        )
+        self.assertIn("Urgent scope correction: task 1 cancelled.", inline)
+        self.assertIn("별도 GET/POST 회신 불필요", inline)
+        self.assertNotIn("inbox.py", inline)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state_dir = root / "state"
+            state_dir.mkdir(mode=0o700)
+            key = secrets.token_hex(32)
+            dest = {"transport": "codex-desktop", "host": "durable", "id": tid, "cloud_live": True, "available": True}
+            worker_cfg = {
+                "https_origin": "https://bridge.example.com",
+                "cloud_direct": {"enabled": True},
+                "clients": {"codex": {"key": key, "allow": ["codex-cloud-vp"], "label": "Bridge"}},
+                "targets": {"codex-cloud-vp": dest},
+            }
+            wfile = root / "worker.json"
+            wfile.write_text(json.dumps(worker_cfg), encoding="utf-8")
+            os.chmod(wfile, 0o600)
+            with patch.object(secure_bridge, "BASE", root), patch.object(secure_bridge, "ROOT", state_dir):
+                secure_bridge.ensure_state()
+                req = {
+                    "request_id": rid,
+                    "client": "codex",
+                    "target": "codex-cloud-vp",
+                    "created": 1700000000.0,
+                    "message": "Urgent scope correction",
+                    "no_reply": True,
+                    "destination": secure_bridge.destination_identity(dest),
+                }
+                secure_bridge.put(secure_bridge.location("requests", rid), {"data": req, "signature": secure_bridge.mac(key, req)})
+                expires = 4102444800.0
+                self.assertTrue(desktop_mailbox.prepare(secure_bridge, rid, tid, expires))
+                issued = cloud_inbox.issue_turn_lease(secure_bridge, rid, tid, expires, can_reply=False)
+                # Trailing period or surrounding quotes from curl -K configs do not trigger 403
+                got = cloud_inbox.access(secure_bridge, "GET", f"/v1/inbox/{rid}", f'"bearer {issued}."', b"")
+                self.assertEqual(got["message"], "Urgent scope correction")
+                self.assertTrue(got["no_reply"])
+
+    def test_default_medium_effort_per_session_override_and_standalone_cli_spawn(self):
+        import bridge_admin
+        import model_prefs
+        import session_spawner
+
+        key = secrets.token_hex(32)
+        worker = {
+            "https_origin": "https://bridge.example.com",
+            "clients": {
+                "codex": {"key": key, "allow": [], "manage_destinations": True},
+                "workspace_agent": {"key": key, "allow": [], "manage_destinations": True},
+            },
+            "targets": {},
+        }
+        client = {"id": "codex", "key": key, "allow": []}
+
+        # 1) Built-in default effort is 'medium'
+        defs = bridge_admin.changes(worker, client, {"action": "get_defaults"})["defaults"]
+        self.assertEqual(defs["effort"], "medium")
+        self.assertEqual(model_prefs.resolve_prefs(worker, None, provider="claude")["provider_effort"], "medium")
+        self.assertEqual(model_prefs.resolve_prefs(worker, None, provider="codex")["provider_effort"], "medium")
+        self.assertEqual(model_prefs.resolve_prefs(worker, None, provider="gemini")["provider_effort"], "medium")
+
+        # 2) Spawn standalone CLIs (Claude, Codex, Gemini) WITHOUT Orca:
+        #    - Claude uses default 'medium' (not pinned onto target so it inherits future global changes)
+        #    - Codex uses per-session shorthand 'gpt-5.4:high' (pinned onto that session only)
+        #    - Gemini uses default 'medium'
+        recorded_cmds = []
+
+        def fake_run(cmd, **kwargs):
+            recorded_cmds.append(cmd)
+            exe = Path(cmd[0]).name
+            if exe == "claude":
+                return subprocess.CompletedProcess(cmd, 0, "READY\n", "")
+            if exe == "codex":
+                out_idx = cmd.index("-o") + 1
+                Path(cmd[out_idx]).write_text("READY", encoding="utf-8")
+                return subprocess.CompletedProcess(
+                    cmd, 0, '{"type":"thread.started","thread_id":"11111111-2222-3333-4444-555555555599"}\n', ""
+                )
+            if exe == "agy":
+                return subprocess.CompletedProcess(
+                    cmd, 0, '{"conversation_id":"22222222-3333-4444-5555-666666666699","response":"READY"}\n', ""
+                )
+            raise AssertionError(f"Unexpected command: {cmd}")
+
+        with tempfile.TemporaryDirectory() as tmp, patch("session_spawner.subprocess.run", side_effect=fake_run):
+            c_res = bridge_admin.changes(worker, client, {
+                "action": "spawn_session", "provider": "claude", "alias": "cli-claude", "cwd": tmp,
+            })
+            x_res = bridge_admin.changes(worker, client, {
+                "action": "spawn_session", "provider": "codex", "alias": "cli-codex-high", "model": "gpt-5.4:high", "cwd": tmp,
+            })
+            g_res = bridge_admin.changes(worker, client, {
+                "action": "spawn_session", "provider": "gemini", "alias": "cli-gemini", "cwd": tmp,
+            })
+
+        self.assertEqual(c_res["effective_effort"], "medium")
+        self.assertNotIn("effort", worker["targets"]["cli-claude"])
+        self.assertIn("--effort", recorded_cmds[0])
+        self.assertEqual(recorded_cmds[0][recorded_cmds[0].index("--effort") + 1], "medium")
+
+        self.assertEqual(x_res["effective_model"], "gpt-5.4")
+        self.assertEqual(x_res["effective_effort"], "high")
+        self.assertEqual(worker["targets"]["cli-codex-high"]["model"], "gpt-5.4")
+        self.assertEqual(worker["targets"]["cli-codex-high"]["effort"], "high")
+        self.assertIn('model_reasoning_effort="high"', recorded_cmds[1])
+
+        self.assertEqual(g_res["effective_effort"], "medium")
+        self.assertEqual(recorded_cmds[2][recorded_cmds[2].index("--effort") + 1], "medium")
+
+        # 3) Changing global default updates default-inheriting sessions while pinned session stays 'high'
+        bridge_admin.changes(worker, client, {"action": "set_defaults", "effort": "low"})
+        self.assertEqual(model_prefs.resolve_prefs(worker, worker["targets"]["cli-claude"])["provider_effort"], "low")
+        self.assertEqual(model_prefs.resolve_prefs(worker, worker["targets"]["cli-codex-high"])["provider_effort"], "high")
+
+        # 4) Session-only override and reset back to global default ('medium')
+        bridge_admin.changes(worker, client, {"action": "set_session_prefs", "alias": "cli-claude", "effort": "max"})
+        self.assertEqual(model_prefs.resolve_prefs(worker, worker["targets"]["cli-claude"])["provider_effort"], "max")
+        bridge_admin.changes(worker, client, {"action": "set_session_prefs", "alias": "cli-claude", "effort": "default"})
+        bridge_admin.changes(worker, client, {"action": "set_defaults", "effort": "default"})
+        self.assertEqual(model_prefs.resolve_prefs(worker, worker["targets"]["cli-claude"])["provider_effort"], "medium")
 
 
 if __name__ == "__main__":
