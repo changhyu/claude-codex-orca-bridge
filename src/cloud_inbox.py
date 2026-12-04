@@ -200,7 +200,15 @@ def active_turn_access(bridge, rid, method, token, body):
         thread, _, can_reply = row
         data, policy = desktop_mailbox.request_data(bridge, rid, thread, conn, "durable")
         config = bridge.secret_file(bridge.BASE / "worker.json")
-        if not eligible(config["targets"].get(data["target"], {})):
+        destination = config["targets"].get(data["target"], {})
+        direct = (
+            config.get("cloud_direct", {}).get("enabled")
+            and destination.get("cloud_live") is True
+            and destination.get("available") is not False
+            and destination.get("host") == "durable"
+            and destination.get("transport") == "codex-desktop"
+        )
+        if not (eligible(destination) or direct):
             raise PermissionError("Cloud inbox is unavailable.")
         if method == "GET":
             return {"request_id": rid, "source": policy["label"], "message": data["message"]}
@@ -212,6 +220,8 @@ def active_turn_access(bridge, rid, method, token, body):
                             (reply, rid)).rowcount:
             raise PermissionError("Cloud inbox authorization was already used.")
         conn.execute("DELETE FROM cloud_turn_leases WHERE id=?", (rid,))
+    if hasattr(bridge, "wake_worker"):
+        bridge.wake_worker()
 
 
 def access(bridge, method, path, authorization, body):
@@ -248,3 +258,5 @@ def access(bridge, method, path, authorization, body):
         reply = body.decode("utf-8")
         bridge.validate_message(reply)
         conn.execute("UPDATE desktop_mailbox SET reply=? WHERE id=?", (reply, rid))
+    if hasattr(bridge, "wake_worker"):
+        bridge.wake_worker()

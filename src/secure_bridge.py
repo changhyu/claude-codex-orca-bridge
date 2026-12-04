@@ -160,14 +160,31 @@ def register_reply(rid, transport, message):
     return token
 
 
+def wake_worker():
+    """Nudge the kqueue-watching worker immediately, including across processes."""
+    if _WORKER_WAKE is not None:
+        _WORKER_WAKE(None)
+    queue = ROOT / "requests"
+    if queue.is_dir() and not queue.is_symlink():
+        marker = queue / ".wake"
+        try:
+            marker.write_text(str(time.time()), encoding="utf-8")
+            marker.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
 def receive(rid, token, transport, message):
     validate_message(message)
     if not REQUEST_ID.fullmatch(rid) or not TOKEN.fullmatch(token):
         return False
     with database("callback") as con:
-        return con.execute(
+        updated = con.execute(
             "UPDATE replies SET reply=?, request=NULL WHERE id=? AND token=? AND transport=? AND expires>? AND reply IS NULL",
             (message, rid, token_hash(token), transport, time.time())).rowcount == 1
+    if updated:
+        wake_worker()
+    return updated
 
 
 def origin(value):
@@ -228,8 +245,6 @@ def _spawn_cli_reply(rid, token, cmd, cwd, *, stdin_text=None, timeout=300):
             receive(rid, token, "orca", reply)
         except (OSError, sqlite3.Error, ValueError):
             return
-        if _WORKER_WAKE is not None:
-            _WORKER_WAKE(None)
 
     threading.Thread(target=_collect, name=f"cli-reply-{rid[:8]}", daemon=True).start()
 

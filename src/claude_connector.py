@@ -47,14 +47,16 @@ TOOLS = [
         "description": (
             "Send one authorized message to an alias returned by list_agents. "
             "Plain message body is delivered by default to Claude sessions; "
-            f"start the message with Bridge-Reply-To: {CLAUDE_PEER_ALIAS} on its own line "
-            "to post the result to the registered Claude peer chat, "
+            f"pass reply_to with your registered Claude cloud alias (or start the message with "
+            f"Bridge-Reply-To: <claude-alias>, e.g. {CLAUDE_PEER_ALIAS}) "
+            "to automatically push the recipient's reply back into that Claude cloud chat, "
             "or pass no_reply: true for one-way notifications."
         ),
         "inputSchema": {
             "type": "object", "properties": {
                 "target": {"type": "string"}, "message": {"type": "string"},
                 "nonce": {"type": "string", "pattern": "^[0-9a-f]{32}$"},
+                "reply_to": {"type": "string", "description": "Registered Claude cloud alias to automatically push the recipient's reply back to."},
                 "no_reply": {"type": "boolean", "description": "Deliver plain body without allocating a reply lease."},
                 "expect_reply": {"type": "boolean", "description": "Attach the compact reply callback envelope when targeting a Claude session."},
             }, "required": ["target", "message"], "additionalProperties": False,
@@ -109,20 +111,23 @@ def handle(bridge, bearer, raw):
                     raise ValueError("list_agents accepts no arguments.")
                 data = {"agents": directory(bridge)}
             elif params.get("name") == "send_to_agent":
-                if not {"target", "message"} <= set(args) <= {"target", "message", "nonce", "no_reply", "expect_reply"}:
+                if not {"target", "message"} <= set(args) <= {"target", "message", "nonce", "reply_to", "no_reply", "expect_reply"}:
                     raise ValueError("Invalid send_to_agent arguments.")
                 for flag in ("no_reply", "expect_reply"):
                     if type(args.get(flag, False)) is not bool:
                         raise ValueError(f"{flag} must be a boolean.")
+                reply_to = args.get("reply_to")
+                if reply_to is not None and not isinstance(reply_to, str):
+                    raise ValueError("reply_to must be a string alias.")
                 no_reply = args.get("no_reply", False)
                 expect_reply = args.get("expect_reply", False)
-                if no_reply and expect_reply:
-                    raise ValueError("no_reply and expect_reply cannot both be true.")
+                if no_reply and (expect_reply or reply_to):
+                    raise ValueError("no_reply cannot be combined with expect_reply or reply_to.")
                 text = args["message"]
                 forwarded = CONNECTOR_FORWARD.match(text) if isinstance(text, str) else None
                 if forwarded:
-                    if "nonce" in args or no_reply:
-                        raise ValueError("Do not combine nonce or no_reply with Bridge-Forward.")
+                    if "nonce" in args or no_reply or reply_to is not None:
+                        raise ValueError("Do not combine nonce, reply_to, or no_reply with Bridge-Forward.")
                     request_id = queue_claude_dispatch(
                         bridge, forwarded[1], forwarded[2],
                         {"target": args["target"], "message": normalize_message(text[forwarded.end():])},
@@ -132,7 +137,7 @@ def handle(bridge, bearer, raw):
                 else:
                     data = claude_peer.queue_message(
                         bridge, bearer, args.get("nonce", uuid.uuid4().hex),
-                        text, args["target"], roster=True, no_reply=no_reply, expect_reply=expect_reply,
+                        text, args["target"], roster=True, return_alias=reply_to, no_reply=no_reply, expect_reply=expect_reply,
                     )
             else:
                 raise ValueError("Unknown MCP tool.")

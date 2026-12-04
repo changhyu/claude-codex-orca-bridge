@@ -643,6 +643,90 @@ class BridgeSmokeTest(unittest.TestCase):
                 row = con.execute("SELECT thread FROM desktop_mailbox WHERE id=?", (rid,)).fetchone()
             self.assertEqual(row, (tid,))
 
+    def test_claude_connector_reply_to_any_claude_alias_and_cross_process_wake(self):
+        import claude_connector
+        import claude_peer
+        import secure_bridge
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state_dir = root / "state"
+            state_dir.mkdir(mode=0o700)
+            bearer = secrets.token_hex(32)
+            fp = secure_bridge.token_hash(bearer)
+            k_codex = secrets.token_hex(32)
+            k_conn = secrets.token_hex(32)
+            k_relay = secrets.token_hex(32)
+            worker_cfg = {
+                "https_origin": "https://bridge.example.com",
+                "clients": {
+                    "codex": {"key": k_codex, "allow": ["claude-peer", "claude-team-a", "codex-cloud-demo"], "label": "Codex"},
+                    "claude_roster_connector": {"key": k_conn, "allow": ["codex-cloud-demo"], "label": "Connector"},
+                    "claude_callback": {"key": k_relay, "allow": ["codex-cloud-demo"], "label": "Relay"},
+                },
+                "targets": {
+                    "claude-peer": {"transport": "claude", "id": "session_Peer000000000000000000"},
+                    "claude-team-a": {"transport": "claude", "id": "session_TeamA00000000000000000"},
+                    "codex-cloud-demo": {"transport": "codex-desktop", "host": "durable", "id": "33333333-4444-5555-6666-777777777777"},
+                },
+            }
+            wfile = root / "worker.json"
+            wfile.write_text(json.dumps(worker_cfg), encoding="utf-8")
+            os.chmod(wfile, 0o600)
+
+            with patch.object(secure_bridge, "BASE", root), patch.object(secure_bridge, "ROOT", state_dir):
+                secure_bridge.ensure_state()
+                with claude_peer.database(secure_bridge) as conn:
+                    conn.execute("INSERT INTO credentials VALUES (?, ?)", (claude_peer.CLAUDE_ALIAS, fp))
+
+                # 1) Explicit reply_to parameter routes Codex Cloud reply back to non-default Claude cloud session
+                code, resp = claude_connector.handle(
+                    secure_bridge,
+                    bearer,
+                    json.dumps({
+                        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                        "params": {"name": "send_to_agent", "arguments": {
+                            "target": "codex-cloud-demo",
+                            "message": "ping from team-a",
+                            "reply_to": "claude-team-a",
+                        }},
+                    }).encode(),
+                )
+                self.assertEqual(code, 200)
+                self.assertFalse(resp["result"].get("isError"))
+                data = resp["result"]["structuredContent"]
+                rid = data["request_id"]
+                self.assertEqual(data["reply_to"], "claude-team-a")
+                self.assertTrue(data["automatic_return"])
+
+                secure_bridge.publish(rid, "claude_roster_connector", "codex-cloud-demo", "replied", k_conn, reply="ACK")
+                claude_peer.notify_returns(secure_bridge, worker_cfg)
+
+                child_rid = claude_peer.return_id(rid)
+                child = secure_bridge.verify(secure_bridge.load(secure_bridge.location("requests", child_rid)), k_codex)
+                self.assertEqual(child["target"], "claude-team-a")
+                self.assertEqual(child["claude_return_of"], rid)
+                self.assertIn("ACK", child["message"])
+
+                # 2) First-line Bridge-Reply-To: <alias> marker also works for any registered Claude alias
+                code2, resp2 = claude_connector.handle(
+                    secure_bridge,
+                    bearer,
+                    json.dumps({
+                        "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                        "params": {"name": "send_to_agent", "arguments": {
+                            "target": "codex-cloud-demo",
+                            "message": "Bridge-Reply-To: claude-team-a\nmarker ping",
+                        }},
+                    }).encode(),
+                )
+                self.assertEqual(code2, 200)
+                self.assertEqual(resp2["result"]["structuredContent"]["reply_to"], "claude-team-a")
+
+                # 3) Cross-process wake_worker leaves no stale .wake file behind
+                secure_bridge.wake_worker()
+                self.assertFalse((state_dir / "requests" / ".wake").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

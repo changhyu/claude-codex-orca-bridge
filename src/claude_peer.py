@@ -20,6 +20,7 @@ RATE_LIMIT_PER_MINUTE = 12
 ENROLLMENT_MARKER = "BRIDGE_CLAUDE_PEER_ENROLL_V1\n"
 RETURN_STATES = {"replied", "reply_failed", "reply_expired", "send_rejected", "target_denied"}
 RETURN_MARKER = f"Bridge-Reply-To: {CLAUDE_ALIAS}\n"
+RETURN_LINE = re.compile(r"\ABridge-Reply-To:\s*([A-Za-z0-9_-]{1,64})\r?\n")
 
 
 @contextlib.contextmanager
@@ -84,22 +85,31 @@ def send(bridge, bearer, data):
                          return_to_sender=push)
 
 
-def queue_message(bridge, bearer, nonce, value, target, *, roster, return_to_sender=False, no_reply=False, expect_reply=False):
+def queue_message(bridge, bearer, nonce, value, target, *, roster, return_to_sender=False, return_alias=None, no_reply=False, expect_reply=False):
     if not isinstance(nonce, str):
         raise ValueError("Invalid nonce.")
     if not re.fullmatch(r"[0-9a-f]{32}", nonce):
         raise ValueError("Invalid nonce.")
     if not isinstance(target, str) or not bridge.ALIAS.fullmatch(target):
         raise ValueError("Invalid bridge alias.")
+    if return_alias is not None:
+        if not isinstance(return_alias, str) or not bridge.ALIAS.fullmatch(return_alias):
+            raise ValueError("Invalid reply_to alias.")
+        return_to_sender = True
     sender = "Claude MCP connector" if roster else CLAUDE_ALIAS
     body = normalize_message(value)
-    if roster and body.startswith(RETURN_MARKER):
+    marker = RETURN_LINE.match(body) if roster else None
+    if marker:
         if no_reply:
             raise ValueError("no_reply cannot be combined with Bridge-Reply-To.")
+        parsed_alias = marker.group(1)
+        if return_alias is not None and return_alias != parsed_alias:
+            raise ValueError("Conflicting reply_to and Bridge-Reply-To aliases.")
+        return_alias = parsed_alias
         return_to_sender = True
-        body = body.removeprefix(RETURN_MARKER)
+        body = body[marker.end():]
     if no_reply and return_to_sender:
-        raise ValueError("no_reply cannot be combined with return_to_sender.")
+        raise ValueError("no_reply cannot be combined with return_to_sender or reply_to.")
     if not body.strip():
         raise ValueError("Expected a nonblank message.")
     message = f"[Bridge from {sender}]\n{body}"
@@ -117,14 +127,16 @@ def queue_message(bridge, bearer, nonce, value, target, *, roster, return_to_sen
         not (return_to_sender or expect_reply) if destination["transport"] == "claude" else False
     )
     callback = None
+    resolved_return_alias = None
     if return_to_sender:
-        receiver = config["targets"].get(CLAUDE_ALIAS, {})
+        resolved_return_alias = return_alias or CLAUDE_ALIAS
+        receiver = config["targets"].get(resolved_return_alias, {})
         if (receiver.get("transport") != "claude"
-                or CLAUDE_ALIAS not in config["clients"]["codex"]["allow"]
+                or resolved_return_alias not in config["clients"]["codex"]["allow"]
                 or (destination["transport"] == "claude" and destination["id"] == receiver["id"])):
-            raise PermissionError("The registered Claude peer return is unavailable.")
+            raise PermissionError(f"The registered Claude return alias '{resolved_return_alias}' is unavailable.")
         callback = bridge.destination_identity(receiver)
-        digest = hashlib.sha256((digest + "\n" + json.dumps(callback, sort_keys=True)).encode()).hexdigest()
+        digest = hashlib.sha256((digest + "\n" + resolved_return_alias + "\n" + json.dumps(callback, sort_keys=True)).encode()).hexdigest()
     now = time.time()
     with database(bridge) as conn:
         conn.execute("BEGIN IMMEDIATE")
@@ -143,7 +155,7 @@ def queue_message(bridge, bearer, nonce, value, target, *, roster, return_to_sen
             request["destination_id"] = destination["id"]
         if callback:
             request["claude_return_to"] = callback
-            request["claude_return_alias"] = CLAUDE_ALIAS
+            request["claude_return_alias"] = resolved_return_alias
         if effective_no_reply:
             request["no_reply"] = True
         elif expect_reply or return_to_sender:
@@ -153,7 +165,11 @@ def queue_message(bridge, bearer, nonce, value, target, *, roster, return_to_sen
         # The queue and audit also carry a stable ID, so an ambiguous retry cannot deliver twice.
         if not path.exists():
             bridge.put(path, {"data": request, "signature": bridge.mac(client["key"], request)})
-    return {"state": "queued", "request_id": request_id}
+    return {
+        "state": "queued",
+        "request_id": request_id,
+        **({"reply_to": resolved_return_alias, "automatic_return": True} if resolved_return_alias else {}),
+    }
 
 
 def status(bridge, bearer, data):
@@ -184,15 +200,15 @@ def status(bridge, bearer, data):
     for field in ("reply", "reply_pending"):
         if field in result:
             response[field] = result[field]
+    original = bridge.verify(bridge.load(bridge.location("requests", request_id)), config["clients"][client_id]["key"])
+    expected_return_alias = original.get("claude_return_alias", CLAUDE_ALIAS)
     returned = bridge.location("results", return_id(request_id))
     if returned.is_file():
         child = bridge.verify(bridge.load(returned), config["clients"]["codex"]["key"])
-        if child["request_id"] == return_id(request_id) and child["target"] == CLAUDE_ALIAS:
+        if child["request_id"] == return_id(request_id) and child["target"] == expected_return_alias:
             response["callback_state"] = child["state"]
-    if "callback_state" not in response:
-        original = bridge.verify(bridge.load(bridge.location("requests", request_id)), config["clients"][client_id]["key"])
-        if original.get("claude_return_to"):
-            response["callback_state"] = "pending"
+    if "callback_state" not in response and original.get("claude_return_to"):
+        response["callback_state"] = "pending"
     return response
 
 

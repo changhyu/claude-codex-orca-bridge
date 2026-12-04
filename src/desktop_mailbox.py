@@ -64,6 +64,8 @@ def access(bridge, rid, thread, reply=None):
             raise ValueError("This request already has a reply or has expired.")
         signed = {"request_id": rid, "thread": thread, "reply": reply}
         stage_reply(rid, {"data": signed, "signature": bridge.mac(policy["key"], signed)})
+        if hasattr(bridge, "wake_worker"):
+            bridge.wake_worker()
         return {"request_id": rid, "state": "reply_queued"}
 
 
