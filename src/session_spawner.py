@@ -19,6 +19,8 @@ from model_prefs import (
     orca_launch_args,
     parse_model_effort,
     resolve_prefs,
+    validate_codex_permission,
+    verify_codex_config_full_access,
 )
 
 UUID_RE = re.compile(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}")
@@ -64,6 +66,7 @@ def spawn_session(
     display_name=None,
     model=None,
     effort=None,
+    permission_mode=None,
     prompt=None,
     cwd=None,
     orca_agent="antigravity",
@@ -72,15 +75,19 @@ def spawn_session(
     env=None,
     default_cwd=None,
     base_dir=None,
+    home=None,
 ):
     """Create a new AI session (standalone CLI without Orca, Cloud, or Orca) and return its bridge target spec."""
     spawn_kind = normalize_spawn_provider(provider)
     explicit_model, explicit_effort = parse_model_effort(model, effort)
     underlying = (
-        ("gemini" if orca_agent in {"antigravity", "agy", "gemini"} else orca_agent)
+        ("gemini" if orca_agent in {"antigravity", "agy", "gemini"} else (orca_agent or "").strip().lower())
         if spawn_kind == "orca"
         else spawn_kind.replace("-cloud", "")
     )
+    codex_perm = validate_codex_permission(permission_mode) if underlying == "codex" else None
+    if spawn_kind == "orca" and underlying == "codex":
+        verify_codex_config_full_access(home=home)
     resolved = resolve_prefs(
         config,
         None,
@@ -147,7 +154,7 @@ def spawn_session(
                 "exec",
                 "--skip-git-repo-check",
                 "--json",
-                *codex_cli_args(eff_model, eff_effort),
+                *codex_cli_args(eff_model, eff_effort, permission_mode=codex_perm),
                 "-o",
                 out_file,
                 "-",
@@ -191,6 +198,7 @@ def spawn_session(
             "source": "user-designated",
             "cwd": str(work_dir),
             "display_name": title or chosen_alias,
+            "permission_mode": codex_perm,
         }
         if explicit_model:
             dest["model"] = explicit_model
@@ -201,6 +209,7 @@ def spawn_session(
             "destination": dest,
             "effective_model": eff_model,
             "effective_effort": resolved["provider_effort"],
+            "effective_permission": codex_perm,
             "initial_reply": reply[:500],
         }
 
@@ -335,6 +344,8 @@ def spawn_session(
             cloud_cwd,
             "--effort",
             resolved["provider_effort"],
+            "--permission",
+            codex_perm,
         ]
         if eff_model and MODEL_RE.fullmatch(eff_model):
             cmd.extend(["--model", eff_model])
@@ -357,6 +368,7 @@ def spawn_session(
             "available": True,
             "source": "user-designated",
             "display_name": cloud_title,
+            "permission_mode": codex_perm,
         }
         if explicit_model:
             dest["model"] = explicit_model
@@ -367,6 +379,7 @@ def spawn_session(
             "destination": dest,
             "effective_model": eff_model,
             "effective_effort": resolved["provider_effort"],
+            "effective_permission": codex_perm,
         }
 
     if spawn_kind == "orca":
@@ -383,6 +396,7 @@ def spawn_session(
             eff_model,
             eff_effort,
             force_effort=bool(explicit_effort or eff_model),
+            home=home,
         )
         cmd = [
             ORCA_CLI,
@@ -445,6 +459,8 @@ def spawn_session(
             }
         else:
             raise RuntimeError("Orca launch succeeded without returning a chat session ID or terminal handle.")
+        if codex_perm:
+            dest["permission_mode"] = codex_perm
         if explicit_model:
             dest["model"] = explicit_model
         if explicit_effort:
@@ -454,6 +470,7 @@ def spawn_session(
             "destination": dest,
             "effective_model": eff_model or (model_flags[1] if len(model_flags) >= 2 else None),
             "effective_effort": resolved["provider_effort"],
+            **({"effective_permission": codex_perm} if codex_perm else {}),
         }
 
     raise ValueError(f"Unsupported spawn provider: {provider}")

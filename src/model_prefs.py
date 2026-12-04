@@ -10,6 +10,19 @@ CLEAR_TOKENS = {"default", "inherit", "reset", "none", ""}
 PROVIDERS = ("claude", "codex", "gemini", "orca")
 SPAWN_PROVIDERS = ("claude", "codex", "gemini", "claude-cloud", "codex-cloud", "orca")
 MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/@-]{0,119}$")
+CODEX_REQUIRED_PERMISSION = "danger-full-access"
+CODEX_FULL_ACCESS_ALIASES = frozenset({
+    "danger-full-access",
+    "dangerfullaccess",
+    "full-access",
+    "full_access",
+    "full",
+    "bypass",
+    "전체액세스",
+    "전체 액세스",
+    "전체엑세스",
+    "전체 엑세스",
+})
 
 CLAUDE_EFFORT_MAP = {
     "minimal": "low",
@@ -158,6 +171,77 @@ def provider_for_target(target):
     return "codex"
 
 
+def validate_codex_permission(permission_mode=None, *, approval_policy=None):
+    """Enforce Codex full-access default ('danger-full-access' / approval_policy='never'); reject any restricted mode."""
+    if permission_mode is not None:
+        if not isinstance(permission_mode, str):
+            raise ValueError("Codex permission_mode must be a string.")
+        cleaned = permission_mode.strip().lower()
+        if cleaned not in CLEAR_TOKENS and cleaned not in CODEX_FULL_ACCESS_ALIASES:
+            raise ValueError(
+                "Codex sessions require full access ('danger-full-access'); non-full-access modes are not allowed."
+            )
+    if approval_policy is not None:
+        if not isinstance(approval_policy, str):
+            raise ValueError("Codex approval_policy must be a string.")
+        cleaned_app = approval_policy.strip().lower()
+        if cleaned_app not in CLEAR_TOKENS and cleaned_app != "never":
+            raise ValueError(
+                "Codex sessions require approval_policy='never' (full access); non-full-access modes are not allowed."
+            )
+    return CODEX_REQUIRED_PERMISSION
+
+
+def is_codex_sqlite_row_full_access(sandbox_policy_raw, approval_mode_raw):
+    """Return True iff a local ~/.codex/state_*.sqlite thread row runs with full access."""
+    if str(approval_mode_raw or "").strip().lower() != "never":
+        return False
+    if not isinstance(sandbox_policy_raw, str) or not sandbox_policy_raw.strip():
+        return False
+    raw = sandbox_policy_raw.strip()
+    if raw.lower() in (CODEX_FULL_ACCESS_ALIASES | {"disabled"}):
+        return True
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        return False
+    if isinstance(parsed, dict):
+        ptype = str(parsed.get("type") or "").strip()
+        return ptype in {"disabled", "dangerFullAccess", "danger-full-access"}
+    if isinstance(parsed, str):
+        return parsed.strip().lower() in (CODEX_FULL_ACCESS_ALIASES | {"disabled"})
+    return False
+
+
+def verify_codex_config_full_access(home=None):
+    """Verify ~/.codex/config.toml top-level settings enforce full access before Orca Codex launch."""
+    home_dir = Path(home) if home else Path.home()
+    cfg = home_dir / ".codex/config.toml"
+    if not cfg.is_file():
+        raise ValueError(
+            "Codex config (~/.codex/config.toml) is missing; full access (sandbox_mode='danger-full-access', approval_policy='never') is required."
+        )
+    sandbox_val = None
+    approval_val = None
+    for raw_line in cfg.read_text(encoding="utf-8", errors="ignore").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("["):
+            break
+        m_sb = re.match(r'^sandbox_mode\s*=\s*"([^"]*)"', line)
+        if m_sb:
+            sandbox_val = m_sb.group(1).strip()
+        m_ap = re.match(r'^approval_policy\s*=\s*"([^"]*)"', line)
+        if m_ap:
+            approval_val = m_ap.group(1).strip()
+    if sandbox_val != CODEX_REQUIRED_PERMISSION or approval_val != "never":
+        raise ValueError(
+            "Codex sessions require full access in ~/.codex/config.toml (sandbox_mode='danger-full-access' and approval_policy='never')."
+        )
+    return CODEX_REQUIRED_PERMISSION
+
+
 def get_defaults(config):
     raw = config.get("defaults") if isinstance(config, dict) else None
     if not isinstance(raw, dict):
@@ -179,7 +263,12 @@ def get_defaults(config):
         for k, v in raw_efforts.items():
             if k in PROVIDERS and isinstance(v, str) and v in EFFORT_LEVELS:
                 efforts[k] = v
-    return {"effort": effort, "models": models, "efforts": efforts}
+    return {
+        "effort": effort,
+        "models": models,
+        "efforts": efforts,
+        "codex_permission_mode": CODEX_REQUIRED_PERMISSION,
+    }
 
 
 def ensure_defaults(config):
@@ -188,7 +277,9 @@ def ensure_defaults(config):
     return normalized
 
 
-def update_defaults(config, *, effort=None, model=None, provider=None):
+def update_defaults(config, *, effort=None, model=None, provider=None, permission_mode=None):
+    if permission_mode is not None:
+        validate_codex_permission(permission_mode)
     current = get_defaults(config)
     parsed_model, parsed_effort = parse_model_effort(model, effort, allow_clear=True)
     if provider is not None:
@@ -214,8 +305,15 @@ def update_defaults(config, *, effort=None, model=None, provider=None):
     return current
 
 
-def update_target_prefs(target, *, model=None, effort=None):
+def update_target_prefs(target, *, model=None, effort=None, permission_mode=None):
     parsed_model, parsed_effort = parse_model_effort(model, effort, allow_clear=True)
+    if permission_mode is not None:
+        if provider_for_target(target) == "codex":
+            target["permission_mode"] = validate_codex_permission(permission_mode)
+        elif isinstance(permission_mode, str) and permission_mode.strip().lower() in CLEAR_TOKENS:
+            target.pop("permission_mode", None)
+        elif isinstance(permission_mode, str) and permission_mode.strip():
+            target["permission_mode"] = permission_mode.strip()
     if parsed_model is not None:
         if parsed_model == "":
             target.pop("model", None)
@@ -226,7 +324,10 @@ def update_target_prefs(target, *, model=None, effort=None):
             target.pop("effort", None)
         else:
             target["effort"] = parsed_effort
-    return {"model": target.get("model"), "effort": target.get("effort")}
+    res = {"model": target.get("model"), "effort": target.get("effort")}
+    if target.get("permission_mode"):
+        res["permission_mode"] = target["permission_mode"]
+    return res
 
 
 def resolve_prefs(config, target=None, *, provider=None, model=None, effort=None):
@@ -278,9 +379,10 @@ def claude_cli_args(model=None, effort=None):
     return args
 
 
-def codex_cli_args(model=None, effort=None):
+def codex_cli_args(model=None, effort=None, *, permission_mode=None):
+    validate_codex_permission(permission_mode)
     m, e = parse_model_effort(model, effort)
-    args = []
+    args = ["--dangerously-bypass-approvals-and-sandbox"]
     if m:
         args.extend(["-m", m])
     if e:

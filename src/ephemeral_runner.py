@@ -9,7 +9,7 @@ import subprocess
 import tempfile
 
 from bridge_settings import CLAUDE_CLI, CODEX_CLI, GEMINI_CLI, ORCA_CLI, PROJECT_DIR
-from model_prefs import claude_cli_args, codex_cli_args, gemini_cli_args, resolve_prefs
+from model_prefs import claude_cli_args, codex_cli_args, gemini_cli_args, resolve_prefs, validate_codex_permission
 
 PROVIDERS = ("claude", "codex", "gemini", "orca")
 UUID_RE = re.compile(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}")
@@ -79,6 +79,7 @@ def run_ephemeral(
     orca_agent="claude",
     model=None,
     effort=None,
+    permission_mode=None,
     config=None,
 ):
     if provider not in PROVIDERS:
@@ -88,6 +89,8 @@ def run_ephemeral(
         work_dir = Path.home()
     proc_env = _default_env(env)
     inner_prov = ("gemini" if orca_agent in {"antigravity", "agy", "gemini"} else orca_agent) if provider == "orca" else provider
+    if inner_prov == "codex":
+        validate_codex_permission(permission_mode)
     prefs = resolve_prefs(config or {}, None, provider=inner_prov, model=model, effort=effort)
     eff_model = prefs["model"]
     eff_effort = prefs["effort"]

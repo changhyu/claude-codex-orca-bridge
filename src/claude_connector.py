@@ -71,10 +71,11 @@ TOOLS = [
 def directory(bridge):
     config = bridge.secret_file(bridge.BASE / "worker.json")
     names = config.get("claude_connector_roster_names", {})
+    allowed = set(config["clients"][CONNECTOR_CLIENT]["allow"])
     return [{"alias": alias, "transport": destination["transport"],
              **({"display_name": title} if (title := names.get(alias) or destination.get("display_name")) else {})}
             for alias, destination in sorted(config["targets"].items())
-            if alias in config["clients"][CONNECTOR_CLIENT]["allow"]]
+            if alias in allowed and destination.get("available") is not False]
 
 
 def handle(bridge, bearer, raw):

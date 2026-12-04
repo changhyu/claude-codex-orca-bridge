@@ -122,8 +122,11 @@ def queue_message(bridge, bearer, nonce, value, target, *, roster, return_to_sen
     config = bridge.secret_file(bridge.BASE / "worker.json")
     client_id = CONNECTOR_CLIENT if roster else RELAY_CLIENT
     client = config["clients"][client_id]
+    from mac_session_registry import resolve_target_alias
+    allowed_set = set(client["allow"])
+    target = resolve_target_alias(config, target, allowed=allowed_set)
     destination = config["targets"].get(target)
-    if not destination or target not in client["allow"]:
+    if not destination or destination.get("available") is False or target not in allowed_set:
         raise PermissionError("The destination is outside the approved scope or unavailable.")
     effective_no_reply = True if no_reply else (
         not (return_to_sender or expect_reply) if destination["transport"] == "claude" else False

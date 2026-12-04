@@ -35,7 +35,10 @@ All local agents share the `agent-bridge` Stdio MCP server:
    - `bridge_send(target="ephemeral-gemini", message="...")`
    - `bridge_send(target="ephemeral-orca", message="...")`
 
-4. **Spawn standalone CLI / Cloud / Orca sessions & manage model/effort (`bridge_manage`)**:
+4. **Spawn standalone CLI / Cloud / Orca sessions & manage permissions/model/effort (`bridge_manage`)**:
+   - **Codex Full-Access Requirement**:
+     - Every Codex session created, resumed, or registered through the bridge (`codex`, `codex-cloud`, `orca` with `orca_agent="codex"`, and `ephemeral-codex`) **defaults to Full Access (`approval_policy="never"`, unrestricted sandbox)**.
+     - **Non-full-access modes are disallowed**: passing any restricted `permission_mode` (`read-only`, `workspace-write`, `on-request`, etc.) is rejected immediately, and restricted local Codex threads in `~/.codex/state_*.sqlite` are excluded from discovery, manual registration, and delivery.
    - **Reasoning Effort Policy**:
      - The global default reasoning effort is **`medium`** (`minimal | low | medium | high | xhigh | max` supported; `"model:effort"` shorthand like `"gpt-5.4:high"` is also accepted).
      - Do **not** change `effort` or global `defaults` on your own. **Only when the user explicitly requests a change**, either:
@@ -60,7 +63,7 @@ All local agents share the `agent-bridge` Stdio MCP server:
   3. Pass `no_reply: true` for one-way notifications.
 - **Codex Cloud**:
   - With remote Streamable HTTP MCP (`/mcp`): call `bridge_list` and `bridge_send(target="...", message="...", reply_to="<your-codex-cloud-alias>")` for automatic `[작업 회신]` push-back.
-  - With a turn Bearer lease (`/v1/inbox/<request_id>`): `GET` to read (`"no_reply": true` means one-way notice), `POST` `text/plain` (`204`) to reply, or `POST /v1/inbox/<request_id>/dispatch` with JSON `{"target":"<alias>","message":"..."}` (`202`) to message any Claude Cloud or local peer and automatically receive its reply back in your Codex Cloud chat.
+  - With a turn Bearer lease (`/v1/inbox/<request_id>`): `GET` to read (`"no_reply": true` means one-way notice), `GET /v1/inbox/<request_id>/targets` to inspect live sendable aliases, `POST` `text/plain` (`204`) to reply, or `POST /v1/inbox/<request_id>/dispatch` with JSON `{"target":"<alias>","message":"..."}` (`202`) to message any Claude Cloud or local peer and automatically receive its reply back in your Codex Cloud chat.
 
 ---
 

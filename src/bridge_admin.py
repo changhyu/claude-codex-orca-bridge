@@ -20,6 +20,7 @@ from model_prefs import (
     parse_model_effort,
     update_defaults,
     update_target_prefs,
+    validate_codex_permission,
 )
 from secure_bridge import ALIAS, BASE, REQUEST_ID, ROOT, ensure_state, load, mac, secret_file, verify
 
@@ -47,16 +48,18 @@ ACTIONS = {
     "enable_orca": {"alias"},
 }
 OPTIONAL_ARGS = {
-    "add_session": {"display_name", "cwd", "model", "effort"},
-    "set_defaults": {"effort", "model", "provider"},
-    "set_session_prefs": {"model", "effort"},
-    "spawn_session": {"alias", "display_name", "model", "effort", "prompt", "cwd", "orca_agent", "surface"},
+    "add_session": {"display_name", "cwd", "model", "effort", "permission_mode"},
+    "set_defaults": {"effort", "model", "provider", "permission_mode"},
+    "set_session_prefs": {"model", "effort", "permission_mode"},
+    "spawn_session": {"alias", "display_name", "model", "effort", "permission_mode", "prompt", "cwd", "orca_agent", "surface"},
 }
 ADMIN_TOOL = {
     "name": "bridge_manage",
     "description": (
         "List bridge destinations, spawn standalone CLI/Cloud/Orca sessions, or manage global default "
-        "('medium' effort by default) and per-session model/effort preferences. Change effort/defaults ONLY when requested by the user."
+        "('medium' effort by default) and per-session model/effort preferences. "
+        "Codex sessions default to full access and reject any non-full-access mode. "
+        "Change effort/defaults ONLY when requested by the user."
     ),
     "inputSchema": {
         "type": "object",
@@ -71,6 +74,7 @@ ADMIN_TOOL = {
             "cwd": {"type": "string", "maxLength": 512},
             "model": {"type": "string", "maxLength": 120, "description": "Optional model ID (or 'model:effort', or 'default' to clear override)."},
             "effort": {"type": "string", "description": "Optional reasoning effort (minimal|low|medium|high|xhigh|max, or 'default' to clear override). Default is 'medium'."},
+            "permission_mode": {"type": "string", "description": "Permission mode for Codex sessions. Defaults to full access; any non-full-access value is rejected."},
             "prompt": {"type": "string", "maxLength": 8000},
             "orca_agent": {"enum": ["antigravity", "claude", "codex"]},
             "surface": {"enum": ["chat", "terminal"]},
@@ -102,7 +106,7 @@ def _clean_display_name(value):
     return cleaned
 
 
-def _build_session_destination(transport, raw_id, display_name=None, cwd=None, model=None, effort=None):
+def _build_session_destination(transport, raw_id, display_name=None, cwd=None, model=None, effort=None, permission_mode=None, home=None):
     if transport not in SESSION_TRANSPORTS:
         raise ValueError("Unsupported session transport.")
     if not isinstance(raw_id, str) or not raw_id.strip():
@@ -122,11 +126,16 @@ def _build_session_destination(transport, raw_id, display_name=None, cwd=None, m
     elif transport == "codex-local":
         if not UUID_RE.fullmatch(sid):
             raise ValueError("codex-local requires a UUID thread ID.")
-        dest = {"transport": "codex-desktop", "host": "local", "id": sid, "provider": "codex", "delivery_path": "codex_queue_resume", "available": True}
+        eff_perm = validate_codex_permission(permission_mode)
+        from mac_session_registry import check_local_codex_thread_full_access
+        if not check_local_codex_thread_full_access(sid, home=home):
+            raise ValueError("Codex local session does not have full access and cannot be registered.")
+        dest = {"transport": "codex-desktop", "host": "local", "id": sid, "provider": "codex", "delivery_path": "codex_queue_resume", "available": True, "permission_mode": eff_perm}
     elif transport == "codex-cloud":
         if not UUID_RE.fullmatch(sid):
             raise ValueError("codex-cloud requires a UUID thread ID.")
-        dest = {"transport": "codex-desktop", "host": "durable", "id": sid, "provider": "codex", "cloud_live": True, "delivery_path": "cloud_direct_queue", "available": True}
+        eff_perm = validate_codex_permission(permission_mode)
+        dest = {"transport": "codex-desktop", "host": "durable", "id": sid, "provider": "codex", "cloud_live": True, "delivery_path": "cloud_direct_queue", "available": True, "permission_mode": eff_perm}
     elif transport == "orca-chat":
         if not sid.startswith("orca_session_id:"):
             sid = "orca_session_id:" + sid
@@ -172,20 +181,27 @@ def validate(arguments):
         _build_session_destination(
             arguments["transport"], arguments["id"], arguments.get("display_name"),
             arguments.get("cwd"), arguments.get("model"), arguments.get("effort"),
+            arguments.get("permission_mode"),
         )
     if action == "set_defaults":
-        if not any(k in arguments for k in ("effort", "model")):
-            raise ValueError("set_defaults requires at least 'effort' or 'model'.")
+        if not any(k in arguments for k in ("effort", "model", "permission_mode")):
+            raise ValueError("set_defaults requires at least 'effort', 'model', or 'permission_mode'.")
         if "provider" in arguments and arguments["provider"] is not None:
             normalize_provider(arguments["provider"])
+        if "permission_mode" in arguments:
+            validate_codex_permission(arguments.get("permission_mode"))
         parse_model_effort(arguments.get("model"), arguments.get("effort"), allow_clear=True)
     if action == "set_session_prefs":
-        if not any(k in arguments for k in ("effort", "model")):
-            raise ValueError("set_session_prefs requires at least 'effort' or 'model'.")
+        if not any(k in arguments for k in ("effort", "model", "permission_mode")):
+            raise ValueError("set_session_prefs requires at least 'effort', 'model', or 'permission_mode'.")
+        if "permission_mode" in arguments and arguments["permission_mode"] is not None and not isinstance(arguments["permission_mode"], str):
+            raise ValueError("permission_mode must be a string.")
         parse_model_effort(arguments.get("model"), arguments.get("effort"), allow_clear=True)
     if action == "spawn_session":
-        normalize_spawn_provider(arguments["provider"])
+        sp_kind = normalize_spawn_provider(arguments["provider"])
         parse_model_effort(arguments.get("model"), arguments.get("effort"))
+        if sp_kind in {"codex", "codex-cloud"} or (sp_kind == "orca" and arguments.get("orca_agent") == "codex"):
+            validate_codex_permission(arguments.get("permission_mode"))
         if "display_name" in arguments and arguments["display_name"] is not None:
             _clean_display_name(arguments["display_name"])
         if "prompt" in arguments and arguments["prompt"] is not None:
@@ -246,12 +262,18 @@ def changes(worker, client, arguments, orca_commands=None, *, pre_spawned=None):
             effort=arguments.get("effort"),
             model=arguments.get("model"),
             provider=arguments.get("provider"),
+            permission_mode=arguments.get("permission_mode"),
         )
         return {"defaults": updated}
     if action == "set_session_prefs":
         if alias not in targets:
             raise ValueError("Unknown destination alias.")
-        prefs = update_target_prefs(targets[alias], model=arguments.get("model"), effort=arguments.get("effort"))
+        prefs = update_target_prefs(
+            targets[alias],
+            model=arguments.get("model"),
+            effort=arguments.get("effort"),
+            permission_mode=arguments.get("permission_mode"),
+        )
         return {"alias": alias, **prefs}
     if action == "spawn_session":
         if pre_spawned is None:
@@ -264,6 +286,7 @@ def changes(worker, client, arguments, orca_commands=None, *, pre_spawned=None):
                 display_name=arguments.get("display_name"),
                 model=arguments.get("model"),
                 effort=arguments.get("effort"),
+                permission_mode=arguments.get("permission_mode"),
                 prompt=arguments.get("prompt"),
                 cwd=arguments.get("cwd"),
                 orca_agent=arguments.get("orca_agent", "antigravity"),
@@ -291,6 +314,7 @@ def changes(worker, client, arguments, orca_commands=None, *, pre_spawned=None):
             "display_name": destination.get("display_name"),
             "effective_model": pre_spawned.get("effective_model"),
             "effective_effort": pre_spawned.get("effective_effort"),
+            **({"effective_permission": pre_spawned["effective_permission"]} if pre_spawned.get("effective_permission") else {}),
             **({"initial_reply": pre_spawned["initial_reply"]} if pre_spawned.get("initial_reply") else {}),
             **({"url": pre_spawned["url"]} if pre_spawned.get("url") else {}),
         }
@@ -330,6 +354,7 @@ def changes(worker, client, arguments, orca_commands=None, *, pre_spawned=None):
         destination = _build_session_destination(
             arguments["transport"], arguments["id"], arguments.get("display_name"),
             arguments.get("cwd"), arguments.get("model"), arguments.get("effort"),
+            arguments.get("permission_mode"),
         )
         targets[alias] = destination
         worker["roster_exclusions"] = [a for a in worker.get("roster_exclusions", []) if a != alias]
@@ -455,6 +480,7 @@ def run_pending(worker_path):
                             display_name=sargs.get("display_name"),
                             model=sargs.get("model"),
                             effort=sargs.get("effort"),
+                            permission_mode=sargs.get("permission_mode"),
                             prompt=sargs.get("prompt"),
                             cwd=sargs.get("cwd"),
                             orca_agent=sargs.get("orca_agent", "antigravity"),

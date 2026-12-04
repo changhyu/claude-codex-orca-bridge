@@ -82,8 +82,10 @@ def sync_connector_targets(config):
     local_inboxes = config.get("connector_local_inboxes", {})
     policy["allow"] = sorted(
         name for name, row in config["targets"].items()
-        if name not in exclusions and (
-            name in published or row.get("source") in DISCOVERED_CLOUD_SOURCES
+        if name not in exclusions and row.get("available") is not False and (
+            name in published
+            or row.get("source") in (DISCOVERED_CLOUD_SOURCES | {"role-alias", "user-designated", "builtin-ephemeral"})
+            or (config.get("mac_auto_registration", {}).get("enabled") and row.get("mac_auto_managed") and row.get("available"))
             or row["transport"] == "orca" and (row.get("auto_discovered") is True or row.get("project_live_orca") is True)
             or (row["transport"] == "codex-desktop" and row.get("host", "local") == "local"
                 and local_inboxes.get(name) == row["id"])

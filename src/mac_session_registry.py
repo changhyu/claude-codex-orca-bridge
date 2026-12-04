@@ -113,8 +113,44 @@ def key(row):
     return row["transport"], row.get("host", "local"), row["id"]
 
 
+def check_local_codex_thread_full_access(thread_id, home=None):
+    """Return False if thread_id exists in ~/.codex/state_*.sqlite without full access (or is archived)."""
+    from model_prefs import is_codex_sqlite_row_full_access
+
+    home_dir = Path(home) if home else Path.home()
+    indexes = [
+        p for p in (home_dir / ".codex").glob("state_*.sqlite")
+        if re.fullmatch(r"state_\d+\.sqlite", p.name) and not p.is_symlink()
+    ]
+    if not indexes:
+        return True
+    index = max(indexes, key=lambda p: int(p.stem.split("_")[1]))
+    if index.stat().st_uid != os.getuid():
+        return False
+    try:
+        with closing(sqlite3.connect(index.as_uri() + "?mode=ro", uri=True, timeout=3)) as conn:
+            cols = {row[1] for row in conn.execute("PRAGMA table_info(threads)")}
+            if not {"sandbox_policy", "approval_mode"} <= cols:
+                row = conn.execute("SELECT archived FROM threads WHERE id=?", (thread_id,)).fetchone()
+                return True if not row else not bool(row[0])
+            row = conn.execute(
+                "SELECT archived, sandbox_policy, approval_mode FROM threads WHERE id=?",
+                (thread_id,),
+            ).fetchone()
+    except sqlite3.Error:
+        return True
+    if not row:
+        return True
+    closed, sandbox_policy, approval_mode = row
+    if closed:
+        return False
+    return is_codex_sqlite_row_full_access(sandbox_policy, approval_mode)
+
+
 def codex_rows(home):
     """Read active local Codex threads from the latest owned SQLite state index."""
+    from model_prefs import CODEX_REQUIRED_PERMISSION, is_codex_sqlite_row_full_access
+
     indexes = [
         p for p in (home / ".codex").glob("state_*.sqlite")
         if re.fullmatch(r"state_\d+\.sqlite", p.name) and not p.is_symlink()
@@ -126,14 +162,19 @@ def codex_rows(home):
         raise ValueError("Session index owner changed.")
     rows, archived = [], set()
     with closing(sqlite3.connect(index.as_uri() + "?mode=ro", uri=True, timeout=3)) as conn:
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(threads)")}
+        has_perms = {"sandbox_policy", "approval_mode"} <= cols
         query = (
-            "SELECT id, cwd, title, archived, source FROM threads "
+            "SELECT id, cwd, title, archived, source, sandbox_policy, approval_mode FROM threads "
             "WHERE source IN ('cli', 'vscode', 'exec') AND attached_thread_parent_id IS NULL"
+            if has_perms
+            else "SELECT id, cwd, title, archived, source, NULL, NULL FROM threads "
+                 "WHERE source IN ('cli', 'vscode', 'exec') AND attached_thread_parent_id IS NULL"
         )
-        for tid, cwd, title, closed, source in conn.execute(query):
+        for tid, cwd, title, closed, source, sandbox_policy, approval_mode in conn.execute(query):
             if not isinstance(tid, str) or not UUID.fullmatch(tid):
                 continue
-            if closed:
+            if closed or (has_perms and not is_codex_sqlite_row_full_access(sandbox_policy, approval_mode)):
                 archived.add(tid)
                 continue
             rows.append({
@@ -144,6 +185,7 @@ def codex_rows(home):
                 "cwd": cwd,
                 "provider": "codex",
                 "index_source": source,
+                "permission_mode": CODEX_REQUIRED_PERMISSION,
             })
     return rows, archived
 
@@ -390,6 +432,9 @@ def reconcile(config, observations, archived, now):
             targets[alias].setdefault("display_name", "Codex Cloud" if row.get("host") == "durable" else alias)
         seen.add(alias)
     for alias, dest in targets.items():
+        if dest.get("transport") == "codex-desktop" and dest.get("host", "local") == "local" and dest.get("id") in archived:
+            dest["available"] = False
+            continue
         if not dest.get("mac_auto_managed"):
             continue
         if (dest.get("host", "local") == "local" and dest["id"] in archived) or alias in excluded or dest["id"] in denied_handles:
@@ -399,7 +444,7 @@ def reconcile(config, observations, archived, now):
     for policy in config["clients"].values():
         allowed = [
             alias for alias in policy["allow"]
-            if not (targets.get(alias, {}).get("mac_auto_managed") and not targets[alias].get("available"))
+            if not (targets.get(alias, {}).get("available") is False and (targets.get(alias, {}).get("mac_auto_managed") or targets.get(alias, {}).get("transport") == "codex-desktop"))
         ]
         allowed += [alias for alias in seen if targets[alias].get("available")]
         policy["allow"] = sorted(set(allowed))
@@ -417,6 +462,11 @@ def reconcile(config, observations, archived, now):
     except ImportError:
         pass
     sync_role_aliases(config, excluded)
+    try:
+        from cloud_roster import sync_connector_targets
+        sync_connector_targets(config)
+    except ImportError:
+        pass
     return seen
 
 

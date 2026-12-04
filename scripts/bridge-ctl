@@ -262,6 +262,8 @@ while i < len(argv):
         args["model"] = argv[i + 1]; i += 2
     elif a == "--effort" and i + 1 < len(argv):
         args["effort"] = argv[i + 1]; i += 2
+    elif a == "--permission" and i + 1 < len(argv):
+        args["permission_mode"] = argv[i + 1]; i += 2
     else:
         raise SystemExit(f"Unknown option: {a}")
 sb.ensure_state()
@@ -299,6 +301,8 @@ while i < len(argv):
         args["model"] = argv[i + 1]; i += 2
     elif a == "--effort" and i + 1 < len(argv):
         args["effort"] = argv[i + 1]; i += 2
+    elif a == "--permission" and i + 1 < len(argv):
+        args["permission_mode"] = argv[i + 1]; i += 2
     elif a == "--cwd" and i + 1 < len(argv):
         args["cwd"] = argv[i + 1]; i += 2
     elif a == "--prompt" and i + 1 < len(argv):
@@ -319,6 +323,7 @@ spawned = ss.spawn_session(
     display_name=args.get("display_name"),
     model=args.get("model"),
     effort=args.get("effort"),
+    permission_mode=args.get("permission_mode"),
     prompt=args.get("prompt"),
     cwd=args.get("cwd"),
     orca_agent=args.get("orca_agent", "antigravity"),
@@ -350,7 +355,7 @@ import model_prefs as mp, secure_bridge as sb
 
 argv = sys.argv[1:]
 pos = []
-model = effort = None
+model = effort = permission_mode = None
 i = 0
 while i < len(argv):
     a = argv[i]
@@ -358,9 +363,14 @@ while i < len(argv):
         model = argv[i + 1]; i += 2
     elif a == "--effort" and i + 1 < len(argv):
         effort = argv[i + 1]; i += 2
+    elif a == "--permission" and i + 1 < len(argv):
+        permission_mode = argv[i + 1]; i += 2
     else:
         pos.append(a); i += 1
 agent = pos[0] if len(pos) >= 1 else "antigravity"
+if agent == "codex":
+    mp.validate_codex_permission(permission_mode)
+    mp.verify_codex_config_full_access()
 worktree = pos[1] if len(pos) >= 2 else "active"
 prompt = pos[2] if len(pos) >= 3 else "Session initialized and standing by."
 w = sb.secret_file(sb.BASE / "worker.json")
@@ -382,7 +392,7 @@ sys.path.insert(0, os.environ["BRIDGE_DIR"])
 import ephemeral_runner as er, secure_bridge as sb
 provider, prompt = sys.argv[1], sys.argv[2]
 argv = sys.argv[3:]
-cwd = model = effort = None
+cwd = model = effort = permission_mode = None
 i = 0
 while i < len(argv):
     a = argv[i]
@@ -390,12 +400,14 @@ while i < len(argv):
         model = argv[i + 1]; i += 2
     elif a == "--effort" and i + 1 < len(argv):
         effort = argv[i + 1]; i += 2
+    elif a == "--permission" and i + 1 < len(argv):
+        permission_mode = argv[i + 1]; i += 2
     elif cwd is None and not a.startswith("--"):
         cwd = a; i += 1
     else:
         raise SystemExit(f"Unknown option: {a}")
 cfg = sb.secret_file(sb.BASE / "worker.json")
-print(er.run_ephemeral(provider, prompt, cwd=cwd, model=model, effort=effort, config=cfg))
+print(er.run_ephemeral(provider, prompt, cwd=cwd, model=model, effort=effort, permission_mode=permission_mode, config=cfg))
 PY
     ;;
   *)

@@ -176,6 +176,12 @@ def request(rid):
         or time.time() - data["created"] > bridge.CLOUD_REPLY_TTL
     ):
         raise PermissionError("Cloud request destination changed")
+    from model_prefs import validate_codex_permission
+    try:
+        if "permission_mode" in target:
+            validate_codex_permission(target.get("permission_mode"))
+    except ValueError as err:
+        raise PermissionError("Codex target lacks full access") from err
     return data, policy, target
 
 
@@ -243,6 +249,8 @@ async def deliver(client, rid):
         turn_params = {
             "threadId": target["id"],
             "clientUserMessageId": str(uuid.UUID(hex=rid)),
+            "approvalPolicy": "never",
+            "sandboxPolicy": {"type": "dangerFullAccess"},
             "input": [{"type": "text", "text": notice, "text_elements": []}],
         }
         if not one_way:

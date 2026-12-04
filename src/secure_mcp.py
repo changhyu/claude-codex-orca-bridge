@@ -236,7 +236,9 @@ def respond(request, client):
         else:
             data = call(name, arguments, client)
         result = {"content": [{"type": "text", "text": json.dumps(data, ensure_ascii=False)}]}
-    except (ValueError, OSError, KeyError, TypeError):
+    except ValueError as err:
+        result = {"isError": True, "content": [{"type": "text", "text": str(err) or "Invalid or unauthorized bridge request."}]}
+    except (OSError, KeyError, TypeError):
         result = {"isError": True, "content": [{"type": "text", "text": "Invalid or unauthorized bridge request."}]}
     return {**base, "result": result}
 

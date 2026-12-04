@@ -637,9 +637,10 @@ class BridgeSmokeTest(unittest.TestCase):
 
             self.assertEqual(state, "queued_desktop")
             self.assertEqual(len(popen_calls), 1)
+            import model_prefs
             self.assertEqual(
-                popen_calls[0][1:7],
-                ["exec", "resume", "--skip-git-repo-check", "-c", 'model_reasoning_effort="medium"', tid],
+                popen_calls[0][1:8],
+                ["exec", "resume", "--skip-git-repo-check", model_prefs.codex_cli_args()[0], "-c", 'model_reasoning_effort="medium"', tid],
             )
             with secure_bridge.database("callback") as con:
                 desktop_mailbox.setup(con)
@@ -1405,6 +1406,83 @@ class BridgeSmokeTest(unittest.TestCase):
                         f"Bearer {tok}",
                         json.dumps({"target": "missing-target-xyz", "message": "probe"}).encode("utf-8"),
                     )
+
+    def test_codex_full_access_default_and_strict_enforcement(self):
+        import sqlite3
+        import bridge_admin
+        import cloud_roster
+        import ephemeral_runner
+        import mac_session_registry
+        import model_prefs
+        import session_spawner
+
+        # 1) Default validation returns full access; restricted modes are rejected
+        self.assertEqual(model_prefs.validate_codex_permission(None), model_prefs.CODEX_REQUIRED_PERMISSION)
+        self.assertEqual(model_prefs.validate_codex_permission("full-access"), model_prefs.CODEX_REQUIRED_PERMISSION)
+        for bad_mode in ("read-only", "workspace-write", "restricted", "on-request", "suggest"):
+            with self.assertRaises(ValueError):
+                model_prefs.validate_codex_permission(bad_mode)
+            with self.assertRaises(ValueError):
+                bridge_admin.validate({"action": "spawn_session", "provider": "codex", "permission_mode": bad_mode})
+            with self.assertRaises(ValueError):
+                bridge_admin.validate({"action": "spawn_session", "provider": "codex-cloud", "permission_mode": bad_mode})
+            with self.assertRaises(ValueError):
+                bridge_admin.validate({"action": "spawn_session", "provider": "orca", "orca_agent": "codex", "permission_mode": bad_mode})
+            with self.assertRaises(ValueError):
+                ephemeral_runner.run_ephemeral("codex", "hi", permission_mode=bad_mode)
+
+        # 2) SQLite local thread filtering admits full-access threads and excludes restricted threads
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp)
+            (fake_home / ".codex").mkdir()
+            db_path = fake_home / ".codex/state_5.sqlite"
+            with sqlite3.connect(db_path) as conn:
+                conn.execute(
+                    "CREATE TABLE threads (id TEXT, cwd TEXT, title TEXT, archived INTEGER, source TEXT, "
+                    "attached_thread_parent_id TEXT, sandbox_policy TEXT, approval_mode TEXT)"
+                )
+                tid_ok = "11111111-2222-3333-4444-555555555561"
+                tid_restricted = "11111111-2222-3333-4444-555555555562"
+                tid_on_req = "11111111-2222-3333-4444-555555555563"
+                conn.execute(
+                    "INSERT INTO threads VALUES (?, ?, ?, 0, 'cli', NULL, ?, 'never')",
+                    (tid_ok, tmp, "Full Access Codex", '{"type":"disabled"}'),
+                )
+                conn.execute(
+                    "INSERT INTO threads VALUES (?, ?, ?, 0, 'cli', NULL, ?, 'never')",
+                    (tid_restricted, tmp, "Restricted Codex", '{"type":"managed","network_access":false}'),
+                )
+                conn.execute(
+                    "INSERT INTO threads VALUES (?, ?, ?, 0, 'cli', NULL, ?, 'on-request')",
+                    (tid_on_req, tmp, "Prompted Codex", '{"type":"disabled"}'),
+                )
+            rows, archived = mac_session_registry.codex_rows(fake_home)
+            self.assertEqual([r["id"] for r in rows], [tid_ok])
+            self.assertIn(tid_restricted, archived)
+            self.assertIn(tid_on_req, archived)
+            self.assertTrue(mac_session_registry.check_local_codex_thread_full_access(tid_ok, home=fake_home))
+            self.assertFalse(mac_session_registry.check_local_codex_thread_full_access(tid_restricted, home=fake_home))
+            with self.assertRaises(ValueError):
+                bridge_admin._build_session_destination("codex-local", tid_restricted, home=fake_home)
+            dest_ok = bridge_admin._build_session_destination("codex-local", tid_ok, home=fake_home)
+            self.assertEqual(dest_ok["permission_mode"], model_prefs.CODEX_REQUIRED_PERMISSION)
+
+            # Orca Codex launch requires full-access config.toml
+            (fake_home / ".codex/config.toml").write_text('sandbox_mode = "read-only"\napproval_policy = "on-request"\n', encoding="utf-8")
+            with self.assertRaises(ValueError):
+                session_spawner.spawn_session({}, "orca", orca_agent="codex", home=fake_home)
+
+        # 3) sync_connector_targets preserves role-alias and user-designated sessions
+        cfg = {
+            "targets": {
+                "local-vp": {"transport": "orca-chat", "id": "orca_session_id:live1", "source": "role-alias", "available": True},
+                "dead-session": {"transport": "orca-chat", "id": "orca_session_id:dead1", "source": "mac-auto-registry", "mac_auto_managed": True, "available": False},
+            },
+            "clients": {"claude_roster_connector": {"allow": []}},
+        }
+        cloud_roster.sync_connector_targets(cfg)
+        self.assertIn("local-vp", cfg["clients"]["claude_roster_connector"]["allow"])
+        self.assertNotIn("dead-session", cfg["clients"]["claude_roster_connector"]["allow"])
 
 
 if __name__ == "__main__":

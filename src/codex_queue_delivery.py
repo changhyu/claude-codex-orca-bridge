@@ -59,7 +59,15 @@ def deliver(bridge, rid, destination, created, *, no_reply=False, model=None, ef
         import cloud_direct
 
         return cloud_direct.enqueue(bridge, rid, destination)
-    from model_prefs import codex_cli_args, resolve_prefs
+    from model_prefs import codex_cli_args, resolve_prefs, validate_codex_permission
+    from mac_session_registry import check_local_codex_thread_full_access
+    try:
+        if "permission_mode" in destination:
+            validate_codex_permission(destination.get("permission_mode"))
+    except ValueError:
+        return "target_denied"
+    if not check_local_codex_thread_full_access(destination["id"]):
+        return "target_denied"
     prefs = resolve_prefs(config or {}, destination, provider="codex", model=model, effort=effort)
     import desktop_mailbox
 
@@ -159,7 +167,7 @@ def deliver(bridge, rid, destination, created, *, no_reply=False, model=None, ef
     except (OSError, subprocess.TimeoutExpired):
         pass
     try:
-        queue_cfg = []
+        queue_cfg = ["-c", 'sandbox_mode="danger-full-access"', "-c", 'approval_policy="never"']
         if prefs.get("model"):
             queue_cfg.extend(["-c", f'model="{prefs["model"]}"'])
         if prefs.get("provider_effort"):

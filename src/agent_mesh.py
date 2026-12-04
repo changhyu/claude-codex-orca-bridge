@@ -139,7 +139,8 @@ def directory(config, allowed, *, include_host=False):
          **({"display_name": title} if (title := item.get("display_name") or roster_names.get(alias)) else {}),
          **({"model": item["model"]} if item.get("model") else {}),
          **({"effort": item["effort"]} if item.get("effort") else {})}
-        for alias, item in sorted(config["targets"].items()) if alias in allowed
+        for alias, item in sorted(config["targets"].items())
+        if alias in allowed and item.get("available") is not False
     ]
 
 
@@ -156,7 +157,11 @@ def queue_claude_dispatch(bridge, parent, token, data, *, via_connector=False):
     config = bridge.secret_file(bridge.BASE / "worker.json")
     client_id = CONNECTOR_CLIENT if via_connector else RELAY_CLIENT
     client = config["clients"][client_id]
-    if target not in client["allow"] or target not in config["targets"]:
+    from mac_session_registry import resolve_target_alias
+    allowed_set = set(client["allow"])
+    target = resolve_target_alias(config, target, allowed=allowed_set)
+    dest_entry = config["targets"].get(target)
+    if target not in allowed_set or not dest_entry or dest_entry.get("available") is False:
         raise PermissionError("Target is unavailable.")
     with bridge.database("worker") as con:
         entry = con.execute("SELECT client,target FROM audit WHERE id=?", (parent,)).fetchone()
