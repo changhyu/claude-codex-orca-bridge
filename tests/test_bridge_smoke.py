@@ -1519,6 +1519,7 @@ class BridgeSmokeTest(unittest.TestCase):
                 },
             }
             secure_bridge.put(root / "worker.json", worker_cfg)
+            (root / "worker.json").chmod(0o600)
             codex_client = {"id": "codex", "key": k_codex, "allow": ["claude-peer", "codex-cloud-peer"]}
 
             with patch.object(secure_bridge, "BASE", root), patch.object(secure_bridge, "ROOT", state), \
