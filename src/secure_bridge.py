@@ -987,6 +987,8 @@ def main():
     setup.add_argument("--orca-handle")
     setup.add_argument("--workspace-agent", action="store_true")
     setup.add_argument("--claude-connector", action="store_true")
+    setup.add_argument("--local-direct", action="store_true",
+                       help="Allow zero static cloud targets and enable local mac_auto_registration for Claude/Codex/Gemini/Orca.")
     setup.add_argument("--client-label", default="Codex MCP")
     worker = commands.add_parser("worker")
     worker.add_argument("config", type=Path)
@@ -1009,21 +1011,26 @@ def main():
                 raise SystemExit("The Orca handle is missing or has no process incarnation.")
             targets["orca"] = {"transport": "orca", "id": args.orca_handle,
                                "incarnation": matches[0]["incarnationId"]}
-        if not targets:
-            raise SystemExit("Configure at least one destination.")
+        if not targets and not args.local_direct:
+            raise SystemExit("Configure at least one destination (or pass --local-direct).")
         if args.claude_connector and not args.claude:
             raise SystemExit("--claude-connector requires --claude.")
-        clients = {"codex": {"key": secrets.token_hex(32), "allow": list(targets), "label": args.client_label}}
+        clients = {"codex": {"key": secrets.token_hex(32), "allow": list(targets), "label": args.client_label,
+                             **({"manage_destinations": True} if args.local_direct else {})}}
         configs = {"client.json": {"id": "codex", **clients["codex"]}}
         if args.workspace_agent:
-            workspace = {"key": secrets.token_hex(32), "allow": list(targets), "label": "Workspace Agent MCP"}
+            workspace = {"key": secrets.token_hex(32), "allow": list(targets), "label": "Workspace Agent MCP",
+                         **({"manage_destinations": True} if args.local_direct else {})}
             clients[agent_mesh.LOCAL_CLIENT] = workspace
             configs["agent-client.json"] = {"id": agent_mesh.LOCAL_CLIENT, **workspace}
         if args.claude_connector:
             for client_id, label in ((agent_mesh.RELAY_CLIENT, "Claude Callback Relay"),
                                      (CONNECTOR_CLIENT, "Claude Remote MCP Connector")):
                 clients[client_id] = {"key": secrets.token_hex(32), "allow": [], "label": label}
-        configs["worker.json"] = {"https_origin": origin(args.origin), "clients": clients, "targets": targets}
+        worker_cfg = {"https_origin": origin(args.origin), "clients": clients, "targets": targets}
+        if args.local_direct:
+            worker_cfg["mac_auto_registration"] = {"enabled": True}
+        configs["worker.json"] = worker_cfg
         # Publish the worker configuration last. Roll back only files created by this invocation.
         with contextlib.ExitStack() as rollback:
             for filename, value in configs.items():
@@ -1036,7 +1043,7 @@ def main():
                 with stream:
                     json.dump(value, stream, ensure_ascii=False, indent=2)
             rollback.pop_all()
-        print("Configured " + ", ".join(targets))
+        print("Configured " + (", ".join(targets) if targets else "local-direct workspace"))
     elif args.command == "callback":
         with Server(("127.0.0.1", args.port), Callback) as server:
             server.serve_forever()

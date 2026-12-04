@@ -779,6 +779,65 @@ class BridgeSmokeTest(unittest.TestCase):
         self.assertIn("bridge_manage", tool_names)
         self.assertIn("bridge_manage_result", tool_names)
 
+    def test_one_command_install_and_uninstall_idempotent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            fake_home = tmp_path / "home"
+            fake_repo = tmp_path / "repo"
+            fake_home.mkdir()
+            (fake_home / "Library/Application Support/Claude").mkdir(parents=True)
+            (fake_home / ".gemini").mkdir(parents=True)
+            # Pre-seed an existing MCP server to ensure install.sh preserves unrelated entries
+            claude_cfg = fake_home / "Library/Application Support/Claude/claude_desktop_config.json"
+            claude_cfg.write_text(json.dumps({"mcpServers": {"keep-me": {"command": "echo"}}}), encoding="utf-8")
+
+            shutil.copytree(REPO_ROOT / "src", fake_repo / "src")
+            shutil.copytree(REPO_ROOT / "scripts", fake_repo / "scripts")
+            (fake_repo / "scripts/install.sh").chmod(0o755)
+            (fake_repo / "scripts/bridge-ctl").chmod(0o755)
+
+            env = {
+                "HOME": str(fake_home),
+                "PATH": f"/usr/bin:/bin:/usr/sbin:/sbin:{Path(sys.executable).parent}",
+                "BRIDGE_PYTHON": sys.executable,
+            }
+            install_cmd = [
+                str(fake_repo / "scripts/install.sh"),
+                "--origin", "https://bridge.example.com",
+                "--project", str(fake_repo),
+                "--prefix", "io.agentbridge.testinstall",
+                "--mcp-name", "agent-bridge-test",
+                "--bin-dir", str(fake_home / ".local/bin"),
+            ]
+            r1 = subprocess.run(install_cmd, env=env, capture_output=True, text=True, check=True)
+            self.assertIn("Installation complete!", r1.stdout)
+            # Second run must be idempotent and preserve worker.json keys
+            wpath = fake_repo / "src/worker.json"
+            first_worker = wpath.read_text(encoding="utf-8")
+            self.assertEqual(wpath.stat().st_mode & 0o777, 0o600)
+            r2 = subprocess.run(install_cmd, env=env, capture_output=True, text=True, check=True)
+            self.assertIn("already exists (preserved)", r2.stdout)
+            self.assertEqual(wpath.read_text(encoding="utf-8"), first_worker)
+
+            # Verify wrapper, MCP merge (without clobbering keep-me), and macOS plists
+            self.assertTrue((fake_home / ".local/bin/bridge-ctl").is_file())
+            merged = json.loads(claude_cfg.read_text(encoding="utf-8"))
+            self.assertIn("keep-me", merged["mcpServers"])
+            self.assertIn("agent-bridge-test", merged["mcpServers"])
+            gem_cfg = json.loads((fake_home / ".gemini/config/mcp_config.json").read_text(encoding="utf-8"))
+            self.assertIn("agent-bridge-test", gem_cfg["mcpServers"])
+            if sys.platform == "darwin":
+                self.assertTrue((fake_home / "Library/LaunchAgents/io.agentbridge.testinstall.worker.plist").is_file())
+                self.assertTrue((fake_repo / "src/retired-launchagents/io.agentbridge.testinstall.callback.plist").is_file())
+
+            # Uninstall cleanly removes only our MCP entry, wrapper, and plists while preserving worker.json
+            subprocess.run(install_cmd + ["--uninstall"], env=env, capture_output=True, text=True, check=True)
+            self.assertFalse((fake_home / ".local/bin/bridge-ctl").exists())
+            after = json.loads(claude_cfg.read_text(encoding="utf-8"))
+            self.assertIn("keep-me", after["mcpServers"])
+            self.assertNotIn("agent-bridge-test", after["mcpServers"])
+            self.assertTrue(wpath.is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

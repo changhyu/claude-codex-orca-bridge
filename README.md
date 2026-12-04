@@ -32,6 +32,20 @@ Cloud AI coding sessions and local multi-agent terminals operate in separate san
 
 ### Quickstart (English)
 
+**One-command local setup (macOS / Linux — auto-configures `0600` keys, LaunchAgents, `bridge-ctl`, and MCP for Claude / Codex / Gemini):**
+
+```bash
+git clone https://github.com/changhyu/claude-codex-orca-bridge.git
+cd claude-codex-orca-bridge
+./scripts/install.sh --project /path/to/your/project --start
+# To also enable bidirectional Claude/Codex Cloud mode later:
+bridge-ctl on --cloud
+# Clean uninstall (preserves worker.json keys):
+./scripts/install.sh --uninstall
+```
+
+Or configure manually step-by-step:
+
 ```bash
 # 1. List eligible local Orca agent terminals (optional)
 python3 src/secure_bridge.py list-orca
@@ -129,6 +143,7 @@ flowchart LR
 │   ├── agent-client.example.json  # 로컬 워크스페이스 에이전트 공용 MCP 설정 예시
 │   └── mcp-config.example.json    # Claude Desktop / Codex / Antigravity MCP 등록 예시
 ├── scripts/
+│   ├── install.sh                 # 원커맨드 설치·제거기 (0600 키·LaunchAgents·4대 앱 MCP 자동 등록)
 │   └── bridge-ctl                 # 초경량 로컬/클라우드 전환 제어기 (on / on --cloud / off / sync / status)
 ├── src/
 │   ├── secure_bridge.py           # 메인 CLI (configure, worker, callback, list-orca, read, reply)
@@ -153,7 +168,23 @@ flowchart LR
 
 ## 빠른 시작 (Quickstart)
 
-### 1. 초기 설정 생성 (`0600` 권한 자동 적용)
+### 0. 원커맨드 설치 (권장)
+
+저장소를 받은 뒤 한 줄만 실행하면 `0600` 서명 키 생성, `LaunchAgents` 등록(`RunAtLoad=false`), `~/.local/bin/bridge-ctl` 설치, 설치된 앱(Claude.app · Claude CLI · Codex · Gemini/`agy`) MCP 자동 병합까지 한 번에 끝납니다(기존 설정 보존, 멱등 실행):
+
+```bash
+git clone https://github.com/changhyu/claude-codex-orca-bridge.git
+cd claude-codex-orca-bridge
+./scripts/install.sh --project /path/to/your/project --start
+
+# 클라우드 양방향까지 켤 때 (worker + callback + tunnel + cloud-direct, 브라우저 0개)
+bridge-ctl on --cloud
+
+# 깔끔하게 제거할 때 (기존 키 파일 worker.json은 안전하게 보존)
+./scripts/install.sh --uninstall
+```
+
+### 1. 수동 초기 설정 생성 (`0600` 권한 자동 적용)
 
 콜백 수신용 HTTPS 도메인(예: Cloudflare Tunnel로 `http://127.0.0.1:8766`에 연결된 도메인)과 연결할 Claude Cloud 세션 또는 Orca 터미널 핸들을 지정해 초기 설정(`src/worker.json`, `src/client.json`)을 생성합니다.
 
