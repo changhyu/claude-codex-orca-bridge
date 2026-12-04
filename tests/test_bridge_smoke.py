@@ -918,6 +918,75 @@ class BridgeSmokeTest(unittest.TestCase):
         self.assertEqual([c[1:3] for c in orca_calls], [["terminal", "create"], ["terminal", "wait"], ["terminal", "close"]])
         self.assertIn("--tab", orca_calls[2])
 
+    def test_codex_cloud_and_local_no_reply_never_prompts_post_or_returns_403(self):
+        import cloud_inbox
+        import codex_desktop_delivery
+        import desktop_mailbox
+        import secure_bridge
+
+        rid = "e" * 32
+        thread_id = "66666666-7777-8888-9999-aaaaaaaaaaaa"
+        notice = codex_desktop_delivery.mailbox_notice(rid, "durable", cloud_ticket="f" * 64, no_reply=True)
+        self.assertIn("단방향", notice)
+        self.assertIn("보내지 마세요", notice)
+        self.assertNotIn("HTTP 204가 회신 접수입니다", notice)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state_dir = root / "state"
+            state_dir.mkdir(mode=0o700)
+            key = secrets.token_hex(32)
+            dest = {
+                "transport": "codex-desktop",
+                "host": "durable",
+                "id": thread_id,
+                "cloud_live": True,
+                "available": True,
+            }
+            worker_cfg = {
+                "https_origin": "https://bridge.example.com",
+                "cloud_direct": {"enabled": True},
+                "clients": {"codex": {"key": key, "allow": ["codex-cloud-demo"], "label": "Local Bridge"}},
+                "targets": {"codex-cloud-demo": dest},
+            }
+            wfile = root / "worker.json"
+            wfile.write_text(json.dumps(worker_cfg), encoding="utf-8")
+            os.chmod(wfile, 0o600)
+
+            with patch.object(secure_bridge, "BASE", root), patch.object(secure_bridge, "ROOT", state_dir):
+                secure_bridge.ensure_state()
+                req_data = {
+                    "request_id": rid,
+                    "client": "codex",
+                    "target": "codex-cloud-demo",
+                    "created": 1700000000.0,
+                    "message": "Skill update announcement",
+                    "no_reply": True,
+                    "destination": secure_bridge.destination_identity(dest),
+                }
+                secure_bridge.put(
+                    secure_bridge.location("requests", rid),
+                    {"data": req_data, "signature": secure_bridge.mac(key, req_data)},
+                )
+                expires = 4102444800.0
+                self.assertTrue(desktop_mailbox.prepare(secure_bridge, rid, thread_id, expires))
+                ticket = cloud_inbox.issue_turn_lease(secure_bridge, rid, thread_id, expires, can_reply=False)
+
+                # GET exposes no_reply=True
+                got = cloud_inbox.access(secure_bridge, "GET", f"/v1/inbox/{rid}", f"Bearer {ticket}", b"")
+                self.assertTrue(got["no_reply"])
+                self.assertEqual(got["message"], "Skill update announcement")
+
+                # Even if an agent still POSTs an ack to /v1/inbox/<rid>, it succeeds cleanly (None -> 204)
+                # without raising PermissionError (403), burns the lease, and does NOT record a reply loop
+                res = cloud_inbox.access(secure_bridge, "POST", f"/v1/inbox/{rid}", f"Bearer {ticket}", b"ack")
+                self.assertIsNone(res)
+                with secure_bridge.database("callback") as con:
+                    mb_row = con.execute("SELECT reply FROM desktop_mailbox WHERE id=?", (rid,)).fetchone()
+                    lease_row = con.execute("SELECT 1 FROM cloud_turn_leases WHERE id=?", (rid,)).fetchone()
+                self.assertEqual(mb_row, (None,))
+                self.assertIsNone(lease_row)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -54,7 +54,7 @@ def lifecycle(thread_id):
         return ("unknown", None)
 
 
-def deliver(bridge, rid, destination, created):
+def deliver(bridge, rid, destination, created, *, no_reply=False):
     if destination.get("host", "local") != "local":
         import cloud_direct
 
@@ -64,11 +64,17 @@ def deliver(bridge, rid, destination, created):
     if not desktop_mailbox.prepare(bridge, rid, destination["id"], created + bridge.CLOUD_REPLY_TTL):
         return "target_denied"
     mailbox_cmd = f"{sys.executable} -B {bridge.BASE / 'desktop_mailbox.py'}"
-    notice = (
-        f"Bridge request {rid} is in the local mailbox. "
-        f"Read it with `{mailbox_cmd} {rid}` and send your UTF-8 reply through stdin to "
-        f"`{mailbox_cmd} {rid} --reply`."
-    )
+    if no_reply:
+        notice = (
+            f"Bridge one-way notice {rid} is in the local mailbox. "
+            f"Read it with `{mailbox_cmd} {rid}`. No `--reply` is needed."
+        )
+    else:
+        notice = (
+            f"Bridge request {rid} is in the local mailbox. "
+            f"Read it with `{mailbox_cmd} {rid}` and send your UTF-8 reply through stdin to "
+            f"`{mailbox_cmd} {rid} --reply`."
+        )
     state, _ = lifecycle(destination["id"])
     idle = state == "idle"
     env = bridge._cli_env() if hasattr(bridge, "_cli_env") else os.environ.copy()

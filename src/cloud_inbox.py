@@ -210,12 +210,14 @@ def active_turn_access(bridge, rid, method, token, body):
         )
         if not (eligible(destination) or direct):
             raise PermissionError("Cloud inbox is unavailable.")
+        one_way = bool(not can_reply or data.get("no_reply") or data.get("vice_return_of") or data.get("completion_of"))
         if method == "GET":
-            return {"request_id": rid, "source": policy["label"], "message": data["message"]}
-        if not can_reply or data.get("vice_return_of"):
-            raise PermissionError("A completion notification only supports reading.")
+            return {"request_id": rid, "source": policy["label"], "message": data["message"], "no_reply": one_way}
         reply = body.decode("utf-8")
         bridge.validate_message(reply)
+        if one_way:
+            conn.execute("DELETE FROM cloud_turn_leases WHERE id=?", (rid,))
+            return None
         if not conn.execute("UPDATE desktop_mailbox SET reply=? WHERE id=? AND reply IS NULL",
                             (reply, rid)).rowcount:
             raise PermissionError("Cloud inbox authorization was already used.")
@@ -252,7 +254,7 @@ def access(bridge, method, path, authorization, body):
                             (nonce, int(timestamp) + CLOCK_WINDOW)).rowcount:
             raise PermissionError("Cloud inbox authorization was already used.")
         if method == "GET":
-            return {"request_id": rid, "source": policy["label"], "message": data["message"]}
+            return {"request_id": rid, "source": policy["label"], "message": data["message"], "no_reply": bool(data.get("no_reply") or data.get("vice_return_of"))}
         if data.get("vice_return_of"):
             raise PermissionError("A completion notification only supports reading.")
         reply = body.decode("utf-8")

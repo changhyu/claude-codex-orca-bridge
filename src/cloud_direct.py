@@ -225,8 +225,11 @@ async def deliver(client, rid):
         expires = time.time() + bridge.CLOUD_REPLY_TTL
         if not desktop_mailbox.prepare(bridge, rid, target["id"], expires):
             raise ValueError("Mailbox mismatch")
-        ticket = cloud_inbox.issue_turn_lease(bridge, rid, target["id"], expires, can_reply=not data.get("no_reply"))
-        notice = mailbox_notice(rid, "durable", cloud_ticket=ticket)
+        is_no_reply = bool(data.get("no_reply"))
+        is_return = bool(data.get("vice_return_of") or data.get("completion_of"))
+        one_way = is_no_reply or is_return
+        ticket = cloud_inbox.issue_turn_lease(bridge, rid, target["id"], expires, can_reply=not one_way)
+        notice = mailbox_notice(rid, "durable", return_only=is_return, cloud_ticket=ticket, no_reply=is_no_reply)
         if status == "notLoaded":
             await client.call("thread/resume", {"threadId": target["id"], "excludeTurns": True})
         turn_params = {
@@ -262,10 +265,10 @@ async def deliver(client, rid):
             rid,
             data["client"],
             data["target"],
-            "delivered",
+            "notification_delivered" if one_way else "delivered",
             policy["key"],
             receipt="cloud_direct_queue",
-            reply_pending=not data.get("no_reply"),
+            reply_pending=not one_way,
         )
     except RpcError as error:
         bridge.publish(rid, data["client"], data["target"], "send_rejected", policy["key"], error_code=error.code)

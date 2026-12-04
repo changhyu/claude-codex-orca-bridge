@@ -390,9 +390,13 @@ def dispatch_desktop(rid, client, target, key, message, created, destination, cl
     if destination.get("mac_auto_managed"):
         import codex_queue_delivery
 
-        state = codex_queue_delivery.deliver(bridge_api, rid, destination, created)
+        one_way = bool(return_only or direct_notification)
+        state = codex_queue_delivery.deliver(bridge_api, rid, destination, created, no_reply=one_way)
         if state == "steered_desktop":
-            publish(rid, client, target, "delivered", key, receipt="turn_steer", reply_pending=True)
+            publish(rid, client, target, "notification_delivered" if one_way else "delivered", key,
+                    receipt="turn_steer", reply_pending=not one_way)
+        elif one_way and state == "queued_desktop":
+            publish(rid, client, target, "notification_delivered", key, receipt="queued_desktop", reply_pending=False)
         else:
             publish(rid, client, target, state, key, reply_pending=state == "queued_desktop")
         return state
@@ -929,6 +933,7 @@ class Callback(BaseHTTPRequestHandler):
                 "Cloud inbox authorization was already used.",
                 "No received request for this Codex chat.",
                 "Bridge request destination no longer matches this Codex chat.",
+                "A completion notification only supports reading.",
             }
             reason = str(error) if str(error) in allowed_reasons else type(error).__name__
             print(f"Codex Cloud inbox denied: {reason}", flush=True)

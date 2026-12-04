@@ -135,7 +135,7 @@ def turn_payload(request_id, message, thread_id=ADMIN_THREAD, *, cloud_admission
     }
 
 
-def mailbox_notice(request_id, host_id, return_only=False, *, cloud_ticket=None, continuation=False):
+def mailbox_notice(request_id, host_id, return_only=False, *, cloud_ticket=None, continuation=False, no_reply=False):
     if host_id not in {"local", "durable"} or len(request_id) != 32 or uuid.UUID(hex=request_id).hex != request_id:
         raise ValueError("Invalid mailbox alert.")
     reader = (f"orca-bridge terminal inbox --request {request_id} --json" if host_id == "local"
@@ -147,8 +147,12 @@ def mailbox_notice(request_id, host_id, return_only=False, *, cloud_ticket=None,
     if continuation:
         return (f"브릿지 작업 회신 {request_id}. {reader} 로 이미 승인된 작업의 결과를 읽으세요. "
                 "원래 요청과 검증 근거를 대조하고 기존 사용자 권한 범위에서 다음 조치를 이어가세요.")
+    if no_reply:
+        return (f"브릿지 단방향 공지 {request_id}. {reader} 으로 공지 내용을 확인하세요. "
+                "단방향 알림이므로 브릿지 회신(POST 또는 --reply)은 보내지 마세요.")
     if return_only:
-        return f"브릿지 작업 회신 {request_id}. {reader} 으로 작업 결과를 확인하세요."
+        return (f"브릿지 작업 회신 {request_id}. {reader} 으로 작업 결과를 확인하세요. "
+                "이미 완료된 회신이므로 추가 회신(POST 또는 --reply)은 보내지 마세요.")
     reply = ("같은 URL과 Authorization으로 UTF-8 text/plain을 POST하세요. HTTP 204가 회신 접수입니다."
              if cloud_ticket else "같은 명령에 --reply 를 붙여 UTF-8 표준입력으로 보내세요.")
     return (
@@ -159,7 +163,7 @@ def mailbox_notice(request_id, host_id, return_only=False, *, cloud_ticket=None,
 
 
 def deliver(request_id, message, thread_id=ADMIN_THREAD, host_id="local", *, wake_only=False, return_only=False,
-            presentation=None, cloud_ticket=None, continuation=False):
+            presentation=None, cloud_ticket=None, continuation=False, no_reply=False):
     path = Path.home() / ".codex" / "ipc" / "ipc.sock"
     info = path.lstat()
     if not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
@@ -177,7 +181,7 @@ def deliver(request_id, message, thread_id=ADMIN_THREAD, host_id="local", *, wak
         if wake_only:
             # Only fixed bridge control text enters the active turn. Read the external body separately.
             notification = mailbox_notice(request_id, host_id, return_only, cloud_ticket=cloud_ticket,
-                                          continuation=continuation)
+                                          continuation=continuation, no_reply=no_reply)
             message_id = str(uuid.UUID(hex=request_id))
             params = {
                 "conversationId": thread_id, "clientUserMessageId": message_id, "attachments": [],

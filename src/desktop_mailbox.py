@@ -55,11 +55,12 @@ def access(bridge, rid, thread, reply=None):
     with bridge.database("callback") as conn:
         setup(conn)
         data, policy = request_data(bridge, rid, thread, conn)
+        one_way = bool(data.get("no_reply") or data.get("completion_of"))
         if reply is None:
-            return {"request_id": rid, "source": policy["label"], "message": data["message"]}
-        if data.get("completion_of"):
-            raise ValueError("A completion notification only supports reading.")
+            return {"request_id": rid, "source": policy["label"], "message": data["message"], "no_reply": one_way}
         bridge.validate_message(reply)
+        if one_way:
+            return {"request_id": rid, "state": "no_reply_ignored"}
         if conn.execute("SELECT reply FROM desktop_mailbox WHERE id=?", (rid,)).fetchone()[0] is not None:
             raise ValueError("This request already has a reply or has expired.")
         signed = {"request_id": rid, "thread": thread, "reply": reply}
