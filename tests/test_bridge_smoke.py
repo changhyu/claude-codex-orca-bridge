@@ -786,6 +786,8 @@ class BridgeSmokeTest(unittest.TestCase):
             fake_repo = tmp_path / "repo"
             fake_home.mkdir()
             (fake_home / "Library/Application Support/Claude").mkdir(parents=True)
+            (fake_home / ".claude").mkdir(parents=True)
+            (fake_home / ".codex").mkdir(parents=True)
             (fake_home / ".gemini").mkdir(parents=True)
             # Pre-seed an existing MCP server to ensure install.sh preserves unrelated entries
             claude_cfg = fake_home / "Library/Application Support/Claude/claude_desktop_config.json"
@@ -793,6 +795,7 @@ class BridgeSmokeTest(unittest.TestCase):
 
             shutil.copytree(REPO_ROOT / "src", fake_repo / "src")
             shutil.copytree(REPO_ROOT / "scripts", fake_repo / "scripts")
+            shutil.copytree(REPO_ROOT / "skills", fake_repo / "skills")
             (fake_repo / "scripts/install.sh").chmod(0o755)
             (fake_repo / "scripts/bridge-ctl").chmod(0o755)
 
@@ -826,13 +829,28 @@ class BridgeSmokeTest(unittest.TestCase):
             self.assertIn("agent-bridge-test", merged["mcpServers"])
             gem_cfg = json.loads((fake_home / ".gemini/config/mcp_config.json").read_text(encoding="utf-8"))
             self.assertIn("agent-bridge-test", gem_cfg["mcpServers"])
+            # Verify unified skill auto-installation across shared, Claude, Codex, and Gemini skill directories
+            self.assertTrue((fake_home / ".agents/skills/agent-bridge-test/SKILL.md").is_file())
+            self.assertIn(
+                "name: agent-bridge-test",
+                (fake_home / ".agents/skills/agent-bridge-test/SKILL.md").read_text(encoding="utf-8"),
+            )
+            self.assertTrue((fake_home / ".claude/skills/agent-bridge-test").is_symlink())
+            self.assertTrue((fake_home / ".claude/skills/agent-bridge-test/SKILL.md").is_file())
+            self.assertTrue((fake_home / ".codex/skills/agent-bridge-test/SKILL.md").is_file())
+            self.assertTrue((fake_home / ".codex/skills/agent-bridge-test/agents/openai.yaml").is_file())
+            self.assertTrue((fake_home / ".gemini/config/skills/agent-bridge-test/SKILL.md").is_file())
             if sys.platform == "darwin":
                 self.assertTrue((fake_home / "Library/LaunchAgents/io.agentbridge.testinstall.worker.plist").is_file())
                 self.assertTrue((fake_repo / "src/retired-launchagents/io.agentbridge.testinstall.callback.plist").is_file())
 
-            # Uninstall cleanly removes only our MCP entry, wrapper, and plists while preserving worker.json
+            # Uninstall cleanly removes only our MCP entry, skills, wrapper, and plists while preserving worker.json
             subprocess.run(install_cmd + ["--uninstall"], env=env, capture_output=True, text=True, check=True)
             self.assertFalse((fake_home / ".local/bin/bridge-ctl").exists())
+            self.assertFalse((fake_home / ".agents/skills/agent-bridge-test").exists())
+            self.assertFalse((fake_home / ".claude/skills/agent-bridge-test").exists())
+            self.assertFalse((fake_home / ".codex/skills/agent-bridge-test").exists())
+            self.assertFalse((fake_home / ".gemini/config/skills/agent-bridge-test").exists())
             after = json.loads(claude_cfg.read_text(encoding="utf-8"))
             self.assertIn("keep-me", after["mcpServers"])
             self.assertNotIn("agent-bridge-test", after["mcpServers"])

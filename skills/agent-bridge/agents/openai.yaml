@@ -1,0 +1,4 @@
+interface:
+  display_name: "Multi-Agent Bridge (Claude · Codex · Gemini · Orca)"
+  short_description: "Discover, manage, delegate, and run auto-closing ephemeral tasks across local and cloud AI sessions"
+  default_prompt: "Use $agent-bridge to list connected Claude, Codex, Gemini, and Orca sessions and delegate a task."

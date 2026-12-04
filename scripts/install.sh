@@ -19,6 +19,7 @@ BIN_DIR="${BRIDGE_BIN_DIR:-$HOME/.local/bin}"
 CLAUDE_SESSION=""
 TUNNEL_TOKEN_FILE="${BRIDGE_TUNNEL_TOKEN_FILE:-$HOME/.cloudflared/bridge-tunnel.token}"
 REGISTER_MCP="true"
+INSTALL_SKILLS="true"
 START_WORKER="false"
 UNINSTALL="false"
 PYTHON_BIN="${BRIDGE_PYTHON:-$(command -v python3 || true)}"
@@ -36,8 +37,9 @@ Options:
   --bin-dir <dir>               Directory to install bridge-ctl wrapper (default: ~/.local/bin)
   --tunnel-token-file <path>    Optional cloudflared token file for --cloud mode
   --no-mcp                      Skip auto-registering MCP in Claude / Codex / Gemini configs
+  --no-skills                   Skip installing unified agent skill across Claude / Codex / Gemini
   --start                       Start local bridge worker immediately after install
-  --uninstall                   Stop LaunchAgents and remove bridge-ctl wrapper + MCP entries
+  --uninstall                   Stop LaunchAgents and remove bridge-ctl wrapper, MCP entries & skills
   -h, --help                    Show this help message
 EOF
 }
@@ -52,12 +54,18 @@ while [[ $# -gt 0 ]]; do
     --bin-dir) BIN_DIR="$2"; shift 2 ;;
     --tunnel-token-file) TUNNEL_TOKEN_FILE="$2"; shift 2 ;;
     --no-mcp) REGISTER_MCP="false"; shift ;;
+    --no-skills) INSTALL_SKILLS="false"; shift ;;
     --start) START_WORKER="true"; shift ;;
     --uninstall) UNINSTALL="true"; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Unknown option: $1" >&2; usage >&2; exit 1 ;;
   esac
 done
+
+if [[ ! "$MCP_NAME" =~ ^[A-Za-z0-9_-]+$ ]]; then
+  echo "Error: --mcp-name must match ^[A-Za-z0-9_-]+$ (got: $MCP_NAME)" >&2
+  exit 1
+fi
 
 if [[ -z "$PYTHON_BIN" || ! -x "$PYTHON_BIN" ]]; then
   echo "Error: python3 (>=3.10) is required." >&2
@@ -157,11 +165,33 @@ if [[ "$UNINSTALL" == "true" ]]; then
       codex mcp remove "$MCP_NAME" >/dev/null 2>&1 && echo "  [removed] $MCP_NAME from Codex" || true
     fi
   fi
+  if [[ "$INSTALL_SKILLS" == "true" ]]; then
+    "$PYTHON_BIN" -B - "$HOME" "$MCP_NAME" <<'PY'
+import pathlib, shutil, sys
+
+home = pathlib.Path(sys.argv[1])
+name = sys.argv[2]
+for rel in (
+    f".claude/skills/{name}",
+    f".hermes/skills/{name}",
+    f".agents/skills/{name}",
+    f".codex/skills/{name}",
+    f".gemini/config/skills/{name}",
+):
+    target = home / rel
+    if target.is_symlink() or target.is_file():
+        target.unlink()
+        print(f"  [removed] skill {target}")
+    elif target.is_dir():
+        shutil.rmtree(target)
+        print(f"  [removed] skill {target}")
+PY
+  fi
   echo "Done. Existing secrets in $SRC_DIR/worker.json were preserved (delete manually if desired)."
   exit 0
 fi
 
-echo "==> 1/5 Initializing bridge configuration (0600)..."
+echo "==> 1/6 Initializing bridge configuration (0600)..."
 if [[ -f "$SRC_DIR/worker.json" ]]; then
   echo "  [ok] $SRC_DIR/worker.json already exists (preserved)"
 else
@@ -172,7 +202,7 @@ else
   BRIDGE_CALLBACK_ORIGIN="$ORIGIN" BRIDGE_PROJECT_DIR="$PROJECT_DIR" "${cfg_args[@]}"
 fi
 
-echo "==> 2/5 Installing bridge-ctl wrapper in $BIN_DIR..."
+echo "==> 2/6 Installing bridge-ctl wrapper in $BIN_DIR..."
 mkdir -p "$BIN_DIR"
 cat > "$BIN_DIR/bridge-ctl" <<EOF
 #!/usr/bin/env bash
@@ -186,7 +216,7 @@ EOF
 chmod +x "$BIN_DIR/bridge-ctl" "$SCRIPT_DIR/bridge-ctl"
 echo "  [installed] $BIN_DIR/bridge-ctl"
 
-echo "==> 3/5 Generating service definitions..."
+echo "==> 3/6 Generating service definitions..."
 if [[ "$(uname -s)" == "Darwin" ]]; then
   mkdir -p "$LA_DIR" "$RETIRED_DIR" "$LOG_DIR"
   chmod 700 "$RETIRED_DIR" "$LOG_DIR"
@@ -255,7 +285,7 @@ else
   echo "  [info] Non-macOS host detected; skipping LaunchAgents (run worker via systemd/tmux)."
 fi
 
-echo "==> 4/5 Auto-registering local stdio MCP ($MCP_NAME) for detected apps..."
+echo "==> 4/6 Auto-registering local stdio MCP ($MCP_NAME) for detected apps..."
 if [[ "$REGISTER_MCP" == "true" ]]; then
   if [[ -d "/Applications/Claude.app" || -d "$HOME/Library/Application Support/Claude" ]]; then
     merge_json_mcp add "$HOME/Library/Application Support/Claude/claude_desktop_config.json"
@@ -283,7 +313,93 @@ else
   echo "  [skipped] --no-mcp specified"
 fi
 
-echo "==> 5/5 Running one-shot session sync..."
+echo "==> 5/6 Installing unified agent skill ($MCP_NAME) across detected agents..."
+SKILL_SRC_DIR="$REPO_ROOT/skills/agent-bridge"
+if [[ "$INSTALL_SKILLS" == "true" && -f "$SKILL_SRC_DIR/SKILL.md" ]]; then
+  HAS_CLAUDE="false"
+  HAS_CODEX="false"
+  HAS_GEMINI="false"
+  if [[ -d "/Applications/Claude.app" || -d "$HOME/Library/Application Support/Claude" || -d "$HOME/.claude" ]] || command -v claude >/dev/null 2>&1; then
+    HAS_CLAUDE="true"
+  fi
+  if [[ -d "$HOME/.codex" ]] || command -v codex >/dev/null 2>&1; then
+    HAS_CODEX="true"
+  fi
+  if [[ -d "/Applications/Gemini.app" || -d "$HOME/.gemini" ]] || command -v agy >/dev/null 2>&1; then
+    HAS_GEMINI="true"
+  fi
+  "$PYTHON_BIN" -B - "$SKILL_SRC_DIR" "$HOME" "$MCP_NAME" "$HAS_CLAUDE" "$HAS_CODEX" "$HAS_GEMINI" <<'PY'
+import os, pathlib, sys
+
+src_dir = pathlib.Path(sys.argv[1])
+home = pathlib.Path(sys.argv[2])
+name = sys.argv[3]
+has_claude = sys.argv[4] == "true"
+has_codex = sys.argv[5] == "true"
+has_gemini = sys.argv[6] == "true"
+
+skill_md = (src_dir / "SKILL.md").read_text(encoding="utf-8")
+openai_yaml = (src_dir / "agents/openai.yaml").read_text(encoding="utf-8") if (src_dir / "agents/openai.yaml").is_file() else ""
+if name != "agent-bridge":
+    skill_md = skill_md.replace("name: agent-bridge", f"name: {name}", 1)
+    skill_md = skill_md.replace("(`agent-bridge`)", f"(`{name}`)")
+    skill_md = skill_md.replace("`agent-bridge` Stdio MCP", f"`{name}` Stdio MCP")
+    openai_yaml = openai_yaml.replace("$agent-bridge", f"${name}")
+
+def write_text(path: pathlib.Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.is_file() and path.read_text(encoding="utf-8") == content:
+        return
+    path.write_text(content, encoding="utf-8")
+
+# 1) Canonical shared skill directory (~/.agents/skills/<name>)
+canon = home / ".agents/skills" / name
+write_text(canon / "SKILL.md", skill_md)
+if openai_yaml:
+    write_text(canon / "agents/openai.yaml", openai_yaml)
+print(f"  [skill] {canon}")
+
+def ensure_symlink_or_copy(link_parent: pathlib.Path) -> None:
+    link_parent.mkdir(parents=True, exist_ok=True)
+    dest = link_parent / name
+    rel_target = os.path.relpath(canon, link_parent)
+    if dest.is_symlink():
+        if os.readlink(dest) != rel_target:
+            dest.unlink()
+            dest.symlink_to(rel_target)
+        print(f"  [skill] {dest} -> {rel_target}")
+    elif dest.exists():
+        write_text(dest / "SKILL.md", skill_md)
+        if openai_yaml:
+            write_text(dest / "agents/openai.yaml", openai_yaml)
+        print(f"  [skill] {dest} (updated in place)")
+    else:
+        dest.symlink_to(rel_target)
+        print(f"  [skill] {dest} -> {rel_target}")
+
+if has_claude:
+    ensure_symlink_or_copy(home / ".claude/skills")
+
+if (home / ".hermes").is_dir():
+    ensure_symlink_or_copy(home / ".hermes/skills")
+
+if has_codex:
+    codex_dest = home / ".codex/skills" / name
+    write_text(codex_dest / "SKILL.md", skill_md)
+    if openai_yaml:
+        write_text(codex_dest / "agents/openai.yaml", openai_yaml)
+    print(f"  [skill] {codex_dest}")
+
+if has_gemini:
+    gem_dest = home / ".gemini/config/skills" / name
+    write_text(gem_dest / "SKILL.md", skill_md)
+    print(f"  [skill] {gem_dest}")
+PY
+else
+  echo "  [skipped] unified skill installation disabled or skills/agent-bridge missing"
+fi
+
+echo "==> 6/6 Running one-shot session sync..."
 "$BIN_DIR/bridge-ctl" sync || true
 
 if [[ "$START_WORKER" == "true" && "$(uname -s)" == "Darwin" ]]; then

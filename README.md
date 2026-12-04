@@ -33,7 +33,7 @@ Cloud AI coding sessions and local multi-agent terminals operate in separate san
 
 ### Quickstart (English)
 
-**One-command local setup (macOS / Linux — auto-configures `0600` keys, LaunchAgents, `bridge-ctl`, and MCP for Claude / Codex / Gemini):**
+**One-command local setup (macOS / Linux — auto-configures `0600` keys, LaunchAgents, `bridge-ctl`, MCP, and unified agent skills for Claude / Codex / Gemini):**
 
 ```bash
 git clone https://github.com/changhyu/claude-codex-orca-bridge.git
@@ -145,8 +145,10 @@ flowchart LR
 │   ├── agent-client.example.json  # 로컬 워크스페이스 에이전트 공용 MCP 설정 예시
 │   └── mcp-config.example.json    # Claude Desktop / Codex / Antigravity MCP 등록 예시
 ├── scripts/
-│   ├── install.sh                 # 원커맨드 설치·제거기 (0600 키·LaunchAgents·4대 앱 MCP 자동 등록)
+│   ├── install.sh                 # 원커맨드 설치·제거기 (0600 키·LaunchAgents·4대 앱 MCP·통합 스킬 자동 등록)
 │   └── bridge-ctl                 # 초경량 로컬/클라우드 전환 제어기 (on / on --cloud / off / sync / status)
+├── skills/
+│   └── agent-bridge/              # Claude · Codex · Gemini · Orca 공용 에이전트 스킬 (SKILL.md + openai.yaml)
 ├── src/
 │   ├── secure_bridge.py           # 메인 CLI (configure, worker, callback, list-orca, read, reply)
 │   ├── ephemeral_runner.py        # 4대 플랫폼 일회용 실행·자동 종료·자동 정리 (ephemeral-*)
@@ -173,7 +175,7 @@ flowchart LR
 
 ### 0. 원커맨드 설치 (권장)
 
-저장소를 받은 뒤 한 줄만 실행하면 `0600` 서명 키 생성, `LaunchAgents` 등록(`RunAtLoad=false`), `~/.local/bin/bridge-ctl` 설치, 설치된 앱(Claude.app · Claude CLI · Codex · Gemini/`agy`) MCP 자동 병합까지 한 번에 끝납니다(기존 설정 보존, 멱등 실행):
+저장소를 받은 뒤 한 줄만 실행하면 `0600` 서명 키 생성, `LaunchAgents` 등록(`RunAtLoad=false`), `~/.local/bin/bridge-ctl` 설치, 설치된 앱(Claude.app · Claude CLI · Codex · Gemini/`agy`) MCP 자동 병합 및 **공용 브릿지 에이전트 스킬(`~/.agents/skills/`, `~/.claude/skills/`, `~/.codex/skills/`, `~/.gemini/config/skills/`) 자동 배포**까지 한 번에 끝납니다(기존 설정 보존, 멱등 실행):
 
 ```bash
 git clone https://github.com/changhyu/claude-codex-orca-bridge.git
