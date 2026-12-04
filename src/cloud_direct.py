@@ -322,28 +322,30 @@ async def collect_cloud_replies(client):
             if t.get("status", {}).get("type") != "idle":
                 continue
             turns = (await client.call("thread/turns/list", {"threadId": thread, "limit": 8})).get("data", [])
-            completed = {tr["id"] for tr in turns if isinstance(tr, dict) and tr.get("status") == "completed" and tr.get("id")}
-            if not completed:
+            completed_ids = [tr["id"] for tr in turns if isinstance(tr, dict) and tr.get("status") == "completed" and tr.get("id")][:6]
+            if not completed_ids:
                 continue
-            items = (await client.call("thread/items/list", {"threadId": thread, "limit": 30})).get("data", [])
+            items_by_turn = {}
+            for tid in completed_ids:
+                items_by_turn[tid] = (await client.call("thread/items/list", {"threadId": thread, "turnId": tid, "limit": 60})).get("data", [])
         except Exception:
             continue
         for rid in rids:
             matched_turn = None
-            for entry in items:
-                tid = entry.get("turnId")
-                it = entry.get("item") or {}
-                if tid in completed and it.get("type") == "userMessage" and rid in json.dumps(it.get("content", []), ensure_ascii=False):
-                    matched_turn = tid
+            for tid in completed_ids:
+                for entry in items_by_turn.get(tid, ()):
+                    it = entry.get("item") or entry
+                    if it.get("type") == "userMessage" and rid in json.dumps(it.get("content", []), ensure_ascii=False):
+                        matched_turn = tid
+                        break
+                if matched_turn:
                     break
             if not matched_turn:
                 continue
             final_text = None
             fallback_text = None
-            for entry in items:
-                if entry.get("turnId") != matched_turn:
-                    continue
-                it = entry.get("item") or {}
+            for entry in items_by_turn.get(matched_turn, ()):
+                it = entry.get("item") or entry
                 if it.get("type") == "agentMessage" and isinstance(it.get("text"), str) and it["text"].strip():
                     if it.get("phase") == "final_answer":
                         final_text = it["text"].strip()
@@ -362,7 +364,7 @@ async def collect_cloud_replies(client):
                         "UPDATE desktop_mailbox SET reply=? WHERE id=? AND reply IS NULL AND expires>?",
                         (reply_text, rid, time.time()),
                     ).rowcount
-                    conn.execute("DELETE FROM cloud_turn_leases WHERE id=?", (rid,))
+                    conn.execute("UPDATE cloud_turn_leases SET can_reply=0 WHERE id=?", (rid,))
                     if updated:
                         woke = True
             except Exception:

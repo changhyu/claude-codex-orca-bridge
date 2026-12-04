@@ -18,9 +18,14 @@ import desktop_mailbox
 CLOCK_WINDOW = 90
 PATH = re.compile(r"/v1/inbox/([a-f0-9]{32})")
 DISPATCH_PATH = re.compile(r"/v1/inbox/([a-f0-9]{32})/dispatch")
+TARGETS_PATH = re.compile(r"/v1/inbox/([a-f0-9]{32})/targets")
 PROOF = re.compile(r"Bridge-Ed25519 (\d{1,12})\.([a-f0-9]{32})\.([A-Za-z0-9+/]{86}==)")
 RETURN_HEADER = "Bridge-Cloud-Return: "
 RETURN_STATES = {"replied", "reply_failed", "reply_expired", "send_rejected", "target_denied"}
+
+
+class TargetUnavailableError(LookupError):
+    """Requested dispatch target alias does not exist or is currently unavailable."""
 
 
 def key_for(config, alias, destination):
@@ -232,7 +237,7 @@ def active_turn_access(bridge, rid, method, token, body):
         if not conn.execute("UPDATE desktop_mailbox SET reply=? WHERE id=? AND reply IS NULL",
                             (reply, rid)).rowcount:
             raise PermissionError("Cloud inbox authorization was already used.")
-        conn.execute("DELETE FROM cloud_turn_leases WHERE id=?", (rid,))
+        conn.execute("UPDATE cloud_turn_leases SET can_reply=0 WHERE id=?", (rid,))
     if hasattr(bridge, "wake_worker"):
         bridge.wake_worker()
 
@@ -276,47 +281,39 @@ def access(bridge, method, path, authorization, body):
         bridge.wake_worker()
 
 
-def dispatch_from_turn(bridge, path, authorization, body):
-    from bridge_message import normalize_message
-    from codex_outbound import eligible
-    import json
-
-    match = DISPATCH_PATH.fullmatch(path)
+def _verify_turn_lease(bridge, rid, authorization, *, require_dispatchable=True):
     tok = _extract_bearer(authorization)
-    if not match or not tok:
+    if not tok:
         raise PermissionError("Cloud inbox authorization required.")
-    rid = match[1]
-    token = tok
-    if not bridge.TOKEN.fullmatch(token):
+    if not bridge.TOKEN.fullmatch(tok):
         raise PermissionError("Invalid cloud inbox authorization.")
-    payload = json.loads(body.decode("utf-8"))
-    if not isinstance(payload, dict) or not {"target", "message"} <= set(payload) <= {"target", "message", "no_reply", "model", "effort"}:
-        raise ValueError("Expected JSON with target and message.")
-    from model_prefs import parse_model_effort
-    req_model, req_effort = parse_model_effort(payload.get("model"), payload.get("effort"))
-    target_alias = payload["target"]
-    msg_body = normalize_message(payload["message"])
-    no_reply = payload.get("no_reply", False)
-    if not isinstance(target_alias, str) or not bridge.ALIAS.fullmatch(target_alias) or type(no_reply) is not bool:
-        raise ValueError("Invalid dispatch fields.")
-    bridge.validate_message(msg_body)
-
     with bridge.database("callback") as conn:
         desktop_mailbox.setup(conn)
         row = conn.execute(
             "SELECT thread,token_hash,can_reply FROM cloud_turn_leases WHERE id=? AND expires>?",
             (rid, time.time()),
         ).fetchone()
-        if not row or not hmac.compare_digest(row[1], bridge.token_hash(token)) or not row[2]:
+        if not row or not hmac.compare_digest(row[1], bridge.token_hash(tok)):
             raise PermissionError("Invalid cloud inbox authorization.")
         thread = row[0]
         parent_data, _ = desktop_mailbox.request_data(bridge, rid, thread, conn, "durable")
+    if require_dispatchable and (parent_data.get("no_reply") or parent_data.get("vice_return_of") or parent_data.get("completion_of")):
+        raise PermissionError("Invalid cloud inbox authorization.")
+    return thread, parent_data
 
+
+def list_targets_from_turn(bridge, path, authorization):
+    from codex_outbound import eligible
+
+    match = TARGETS_PATH.fullmatch(path)
+    if not match:
+        raise PermissionError("Cloud inbox authorization required.")
+    rid = match[1]
+    _, parent_data = _verify_turn_lease(bridge, rid, authorization, require_dispatchable=False)
     config = bridge.secret_file(bridge.BASE / "worker.json")
     caller_alias = parent_data["target"]
     caller_dest = config["targets"].get(caller_alias, {})
     codex_client = config["clients"].get("codex", {})
-    target_dest = config["targets"].get(target_alias)
     direct = (
         config.get("cloud_direct", {}).get("enabled")
         and caller_dest.get("cloud_live") is True
@@ -324,17 +321,79 @@ def dispatch_from_turn(bridge, path, authorization, body):
         and caller_dest.get("host") == "durable"
         and caller_dest.get("transport") == "codex-desktop"
     )
+    if not (eligible(caller_dest) or direct) or caller_alias not in codex_client.get("allow", []):
+        raise PermissionError("Caller is not authorized to list targets.")
+    targets = []
+    for alias in sorted(codex_client.get("allow", [])):
+        if alias == caller_alias:
+            continue
+        dest = config["targets"].get(alias)
+        if not dest or dest.get("available") is False:
+            continue
+        entry = {
+            "alias": alias,
+            "display_name": dest.get("display_name", alias),
+            "provider": dest.get("provider"),
+            "transport": dest.get("transport"),
+            "host": dest.get("host", "local"),
+        }
+        if dest.get("canonical_alias"):
+            entry["canonical_alias"] = dest["canonical_alias"]
+        targets.append(entry)
+    return {"request_id": rid, "caller": caller_alias, "targets": targets}
+
+
+def dispatch_from_turn(bridge, path, authorization, body):
+    from bridge_message import normalize_message
+    from codex_outbound import eligible
+    from mac_session_registry import resolve_target_alias
+    import json
+
+    match = DISPATCH_PATH.fullmatch(path)
+    if not match:
+        raise PermissionError("Cloud inbox authorization required.")
+    rid = match[1]
+    thread, parent_data = _verify_turn_lease(bridge, rid, authorization, require_dispatchable=True)
+    payload = json.loads(body.decode("utf-8"))
+    if not isinstance(payload, dict) or not {"target", "message"} <= set(payload) <= {"target", "message", "no_reply", "model", "effort"}:
+        raise ValueError("Expected JSON with target and message.")
+    from model_prefs import parse_model_effort
+    req_model, req_effort = parse_model_effort(payload.get("model"), payload.get("effort"))
+    requested_target = payload["target"]
+    msg_body = normalize_message(payload["message"])
+    no_reply = payload.get("no_reply", False)
+    if not isinstance(requested_target, str) or not bridge.ALIAS.fullmatch(requested_target) or type(no_reply) is not bool:
+        raise ValueError("Invalid dispatch fields.")
+    bridge.validate_message(msg_body)
+
+    config = bridge.secret_file(bridge.BASE / "worker.json")
+    caller_alias = parent_data["target"]
+    caller_dest = config["targets"].get(caller_alias, {})
+    codex_client = config["clients"].get("codex", {})
+    allowed_set = set(codex_client.get("allow", []))
+    direct = (
+        config.get("cloud_direct", {}).get("enabled")
+        and caller_dest.get("cloud_live") is True
+        and caller_dest.get("available") is not False
+        and caller_dest.get("host") == "durable"
+        and caller_dest.get("transport") == "codex-desktop"
+    )
+    if not (eligible(caller_dest) or direct) or caller_alias not in allowed_set:
+        raise PermissionError("Caller alias is not authorized for cloud dispatch.")
+
+    target_alias = resolve_target_alias(config, requested_target, allowed=allowed_set)
+    target_dest = config["targets"].get(target_alias)
     if (
-        not (eligible(caller_dest) or direct)
-        or caller_alias not in codex_client.get("allow", [])
-        or target_alias not in codex_client.get("allow", [])
+        target_alias not in allowed_set
         or not target_dest
         or target_dest.get("available") is False
         or target_alias == caller_alias
     ):
-        raise PermissionError("Target alias is unavailable for cloud dispatch.")
+        raise TargetUnavailableError(requested_target)
 
     child_rid = hashlib.sha256(f"cloud-inbox-dispatch:{rid}:{target_alias}:{msg_body}".encode()).hexdigest()[:32]
+    if bridge.location("results", child_rid).is_file():
+        child_rid = hashlib.sha256(f"cloud-inbox-dispatch:{rid}:{target_alias}:{msg_body}:{time.time_ns()}".encode()).hexdigest()[:32]
     req_data = {
         "request_id": child_rid,
         "client": "codex",
@@ -361,10 +420,13 @@ def dispatch_from_turn(bridge, path, authorization, body):
     save_once(bridge, child_rid, req_data, codex_client["key"])
     if hasattr(bridge, "wake_worker"):
         bridge.wake_worker()
-    return {
+    resp = {
         "request_id": child_rid,
         "state": "queued",
         "target": target_alias,
         "reply_to": None if no_reply else caller_alias,
         "automatic_return": not no_reply,
     }
+    if target_alias != requested_target:
+        resp["requested_target"] = requested_target
+    return resp

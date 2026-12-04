@@ -1283,6 +1283,129 @@ class BridgeSmokeTest(unittest.TestCase):
                         _t.sleep(0.05)
                 self.assertEqual(r, ("LOCAL-CLI-DIRECT-PONG",))
 
+    def test_role_aliases_stale_redirect_targets_endpoint_and_post_reply_dispatch(self):
+        import asyncio
+        import time as _time
+        import cloud_direct
+        import cloud_inbox
+        import desktop_mailbox
+        import mac_session_registry
+        import secure_bridge
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state_dir = root / "state"
+            state_dir.mkdir(mode=0o700)
+            key = base64.b64encode(os.urandom(32)).decode("ascii")
+            cloud_tid = "6b1019c4-c048-83ee-86bb-5e1c4ac7c082"
+            rid_parent = "d" * 32
+
+            cloud_dest = {
+                "transport": "codex-desktop", "host": "durable", "id": cloud_tid,
+                "provider": "codex", "available": True, "cloud_live": True,
+            }
+            worker_cfg = {
+                "cloud_direct": {"enabled": True, "account_fingerprint": "fp"},
+                "role_aliases": {
+                    "local-vp": {"display_name": "Local VP", "prefer_transports": ["orca-chat", "orca"]},
+                },
+                "alias_redirects": {
+                    "orca-chat-deadbeef0000": "local-vp",
+                },
+                "clients": {"codex": {"key": key, "allow": ["codex-cloud-vp"], "label": "Bridge"}},
+                "targets": {
+                    "codex-cloud-vp": cloud_dest,
+                    "orca-chat-retired111111": {
+                        "transport": "orca-chat", "host": "local", "id": "orca_session_id:old",
+                        "orca_session_id": "old", "display_name": "Compliance Lead",
+                        "provider": "antigravity", "mac_auto_managed": True, "available": False,
+                    },
+                },
+            }
+            observations = [
+                {
+                    "transport": "orca-chat", "host": "local", "id": "orca_session_id:live-vp",
+                    "orca_session_id": "live-vp", "display_name": "Local VP", "provider": "antigravity",
+                },
+                {
+                    "transport": "orca-chat", "host": "local", "id": "orca_session_id:live-comp",
+                    "orca_session_id": "live-comp", "display_name": "Compliance Lead", "provider": "antigravity",
+                },
+            ]
+            # Multi-pass reconcile must keep both canonical session aliases and role-alias active
+            mac_session_registry.reconcile(worker_cfg, observations, set(), 100.0)
+            mac_session_registry.reconcile(worker_cfg, observations, set(), 130.0)
+            self.assertTrue(worker_cfg["targets"]["local-vp"]["available"])
+            self.assertIn("local-vp", worker_cfg["clients"]["codex"]["allow"])
+            allowed_set = set(worker_cfg["clients"]["codex"]["allow"])
+            self.assertEqual(
+                mac_session_registry.resolve_target_alias(worker_cfg, "orca-chat-deadbeef0000", allowed=allowed_set),
+                "local-vp",
+            )
+            comp_live = mac_session_registry.resolve_target_alias(worker_cfg, "orca-chat-retired111111", allowed=allowed_set)
+            self.assertTrue(comp_live.startswith("orca-chat-"))
+            self.assertNotEqual(comp_live, "orca-chat-retired111111")
+
+            wfile = root / "worker.json"
+            wfile.write_text(json.dumps(worker_cfg), encoding="utf-8")
+            os.chmod(wfile, 0o600)
+
+            with patch.object(secure_bridge, "BASE", root), patch.object(secure_bridge, "ROOT", state_dir), \
+                    patch.object(cloud_direct, "bridge", secure_bridge):
+                secure_bridge.ensure_state()
+                now = _time.time()
+                req_parent = {
+                    "request_id": rid_parent, "client": "codex", "target": "codex-cloud-vp",
+                    "created": now, "message": "coord task",
+                    "destination": secure_bridge.destination_identity(cloud_dest),
+                }
+                secure_bridge.put(
+                    secure_bridge.location("requests", rid_parent),
+                    {"data": req_parent, "signature": secure_bridge.mac(key, req_parent)},
+                )
+                expires = now + 3600.0
+                self.assertTrue(desktop_mailbox.prepare(secure_bridge, rid_parent, cloud_tid, expires))
+                tok = cloud_inbox.issue_turn_lease(secure_bridge, rid_parent, cloud_tid, expires, can_reply=True)
+
+                # Simulate long thread where turnId parameter is required to fetch recent turn items
+                class PaginatedWsClient:
+                    async def call(self, method, params):
+                        if method == "thread/read":
+                            return {"thread": {"status": {"type": "idle"}}}
+                        if method == "thread/turns/list":
+                            return {"data": [{"id": "turn-99", "status": "completed"}]}
+                        if method == "thread/items/list":
+                            if params.get("turnId") != "turn-99":
+                                return {"data": []}
+                            return {"data": [
+                                {"turnId": "turn-99", "item": {"type": "userMessage", "content": [{"type": "text", "text": f"수신 {rid_parent}"}]}},
+                                {"turnId": "turn-99", "item": {"type": "agentMessage", "phase": "final_answer", "text": "LONG-THREAD-REPLY"}},
+                            ]}
+                        raise AssertionError(method)
+
+                asyncio.run(cloud_direct.collect_cloud_replies(PaginatedWsClient()))
+                # Lease remains usable for /targets and /dispatch even after reply was collected!
+                tlist = cloud_inbox.list_targets_from_turn(secure_bridge, f"/v1/inbox/{rid_parent}/targets", f"Bearer {tok}")
+                aliases = {t["alias"] for t in tlist["targets"]}
+                self.assertIn("local-vp", aliases)
+
+                dispatched = cloud_inbox.dispatch_from_turn(
+                    secure_bridge,
+                    f"/v1/inbox/{rid_parent}/dispatch",
+                    f"Bearer {tok}",
+                    json.dumps({"target": "orca-chat-deadbeef0000", "message": "re-measure"}).encode("utf-8"),
+                )
+                self.assertEqual(dispatched["target"], "local-vp")
+                self.assertEqual(dispatched["requested_target"], "orca-chat-deadbeef0000")
+
+                with self.assertRaises(cloud_inbox.TargetUnavailableError):
+                    cloud_inbox.dispatch_from_turn(
+                        secure_bridge,
+                        f"/v1/inbox/{rid_parent}/dispatch",
+                        f"Bearer {tok}",
+                        json.dumps({"target": "missing-target-xyz", "message": "probe"}).encode("utf-8"),
+                    )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -108,13 +108,16 @@ def call(name, args, client):
     if name == SEND["name"] and {"target", "message"} <= args.keys() <= {"target", "message", "reply_to", "forward_to", "attachments", "receive_files", "no_reply", "expect_reply", "allow_forward", "model", "effort"}:
         alias, message = args["target"], args["message"]
         req_model, req_effort = parse_model_effort(args.get("model"), args.get("effort"))
-        if not isinstance(alias, str) or not ALIAS.fullmatch(alias) or alias not in client["allow"]:
+        if not isinstance(alias, str) or not ALIAS.fullmatch(alias):
             raise ValueError("Target alias is not configured for this client.")
         message = normalize_message(message)
         validate_message(message)
         config = secret_file(bridge_api.BASE / "worker.json")
+        from mac_session_registry import resolve_target_alias
+        allowed_set = set(config["clients"][client["id"]]["allow"])
+        alias = resolve_target_alias(config, alias, allowed=allowed_set)
         destination = config["targets"].get(alias)
-        if not destination or alias not in config["clients"][client["id"]]["allow"]:
+        if not destination or destination.get("available") is False or alias not in allowed_set:
             raise ValueError("Target alias is unavailable.")
         for flag in ("receive_files", "no_reply", "expect_reply", "allow_forward"):
             if type(args.get(flag, False)) is not bool:

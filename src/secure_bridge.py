@@ -911,6 +911,12 @@ class Callback(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.command == "GET" and bridge_files.PATH.fullmatch(self.path):
             return self.handle_file_download()
+        if self.command == "GET" and cloud_inbox.TARGETS_PATH.fullmatch(self.path):
+            self.close_connection = True
+            if not self.server.allow_post():
+                self.send_error(429)
+                return
+            return self.handle_cloud_inbox_targets()
         if self.command == "GET" and cloud_inbox.PATH.fullmatch(self.path):
             self.close_connection = True
             if not self.server.allow_post():
@@ -970,11 +976,31 @@ class Callback(BaseHTTPRequestHandler):
         if payload:
             self.wfile.write(payload)
 
+    def _send_json(self, code, data):
+        payload = json.dumps(data, ensure_ascii=False).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def handle_cloud_inbox_targets(self):
+        headers = self.headers.get_all("Authorization", [])
+        if len(headers) != 1:
+            return self._send_json(403, {"error": "forbidden", "message": "Authorization header required."})
+        try:
+            result = cloud_inbox.list_targets_from_turn(bridge_api, self.path, headers[0])
+        except PermissionError as err:
+            return self._send_json(403, {"error": "forbidden", "message": str(err)})
+        except (OSError, sqlite3.Error):
+            return self._send_json(503, {"error": "unavailable"})
+        return self._send_json(200, result)
+
     def handle_cloud_inbox_dispatch(self):
         headers = self.headers.get_all("Authorization", [])
         if len(headers) != 1:
-            self.send_error(403)
-            return
+            return self._send_json(403, {"error": "forbidden", "message": "Authorization header required."})
         try:
             if (self.headers.get("Transfer-Encoding") or self.headers.get_content_type() != "application/json"
                     or len(self.headers.get_all("Content-Length", [])) != 1):
@@ -986,22 +1012,22 @@ class Callback(BaseHTTPRequestHandler):
             if len(body) != count:
                 raise ValueError("Truncated dispatch body.")
             result = cloud_inbox.dispatch_from_turn(bridge_api, self.path, headers[0], body)
-        except PermissionError:
-            self.send_error(403)
-            return
-        except (ValueError, TypeError, KeyError):
-            self.send_error(400)
-            return
+        except cloud_inbox.TargetUnavailableError as err:
+            rid_m = cloud_inbox.DISPATCH_PATH.fullmatch(self.path)
+            targets_url = f"/v1/inbox/{rid_m[1]}/targets" if rid_m else "/v1/inbox/<rid>/targets"
+            return self._send_json(404, {
+                "error": "target_unavailable",
+                "target": str(err),
+                "targets_url": targets_url,
+                "message": "Target alias is not active. Query targets_url with the same Authorization header for live aliases.",
+            })
+        except PermissionError as err:
+            return self._send_json(403, {"error": "forbidden", "message": str(err)})
+        except (ValueError, TypeError, KeyError) as err:
+            return self._send_json(400, {"error": "bad_request", "message": str(err)})
         except (OSError, sqlite3.Error):
-            self.send_error(503)
-            return
-        payload = json.dumps(result, ensure_ascii=False).encode()
-        self.send_response(202)
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(payload)))
-        self.end_headers()
-        self.wfile.write(payload)
+            return self._send_json(503, {"error": "unavailable"})
+        return self._send_json(202, result)
 
     do_PUT = do_GET
     do_DELETE = do_GET

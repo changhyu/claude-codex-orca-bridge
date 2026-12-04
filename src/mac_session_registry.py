@@ -24,6 +24,89 @@ import secure_bridge as bridge
 
 SOURCE = "mac-auto-registry"
 UUID = re.compile(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}")
+GENERIC_TITLES = {"", "codex", "codex cloud", "claude", "claude app", "gemini", "gemini app", "terminal"}
+
+
+def sync_role_aliases(config, excluded=None):
+    excluded = set(excluded or ())
+    targets = config.get("targets", {})
+    role_specs = config.get("role_aliases", {})
+    if not isinstance(role_specs, dict):
+        return
+    for role_alias, spec in role_specs.items():
+        if role_alias in excluded or not isinstance(spec, dict):
+            continue
+        want_title = str(spec.get("display_name") or "").strip()
+        if not want_title:
+            continue
+        prefer = list(spec.get("prefer_transports") or ["orca-chat", "orca", "gemini-app", "claude-app", "codex-desktop"])
+        want_host = spec.get("host")
+        want_provider = spec.get("provider")
+        candidates = []
+        for name, dest in targets.items():
+            if name == role_alias or dest.get("source") == "role-alias" or dest.get("available") is False:
+                continue
+            if str(dest.get("display_name") or "").strip() != want_title:
+                continue
+            if want_host and dest.get("host", "local") != want_host:
+                continue
+            if want_provider and dest.get("provider") != want_provider:
+                continue
+            rank = prefer.index(dest.get("transport")) if dest.get("transport") in prefer else len(prefer)
+            candidates.append((rank, -(dest.get("last_seen") or 0), name, dest))
+        prior = targets.get(role_alias, {})
+        if candidates:
+            candidates.sort(key=lambda item: (item[0], item[1], item[2]))
+            _, _, best_alias, best_dest = candidates[0]
+            preserved = {k: prior[k] for k in ("model", "effort") if k in prior}
+            targets[role_alias] = {
+                **best_dest,
+                **preserved,
+                "source": "role-alias",
+                "canonical_alias": best_alias,
+                "mac_auto_managed": False,
+                "available": True,
+            }
+            for policy in config.get("clients", {}).values():
+                if role_alias not in policy["allow"]:
+                    policy["allow"] = sorted(set(policy["allow"]) | {role_alias})
+        elif prior.get("source") == "role-alias":
+            prior["available"] = False
+            for policy in config.get("clients", {}).values():
+                policy["allow"] = [a for a in policy["allow"] if a != role_alias]
+
+
+def resolve_target_alias(config, alias, allowed=None):
+    targets = config.get("targets", {})
+    redirects = config.get("alias_redirects", {})
+    cur = alias
+    visited = set()
+    if isinstance(redirects, dict):
+        while isinstance(cur, str) and cur in redirects and cur not in visited and len(visited) < 4:
+            visited.add(cur)
+            nxt = redirects[cur]
+            if isinstance(nxt, str) and nxt:
+                cur = nxt
+            else:
+                break
+    dest = targets.get(cur)
+    if dest and dest.get("available") is not False and (allowed is None or cur in allowed):
+        return cur
+    if dest and dest.get("available") is False:
+        title = str(dest.get("display_name") or "").strip()
+        if title.lower() not in GENERIC_TITLES:
+            old_host = dest.get("host", "local")
+            matches = {}
+            for cand_alias, cand in targets.items():
+                if cand.get("available") is False or cand.get("source") == "role-alias":
+                    continue
+                if allowed is not None and cand_alias not in allowed:
+                    continue
+                if str(cand.get("display_name") or "").strip() == title and cand.get("host", "local") == old_host:
+                    matches.setdefault(key(cand), cand_alias)
+            if len(matches) == 1:
+                return next(iter(matches.values()))
+    return cur
 
 
 def key(row):
@@ -247,11 +330,12 @@ def reconcile(config, observations, archived, now):
             or not row.get("id")
         ):
             continue
-        existing = [name for name, dest in targets.items() if key(dest) == key(row)]
+        existing = [name for name, dest in targets.items() if dest.get("source") != "role-alias" and key(dest) == key(row)]
         if row.get("orca_session_id"):
             existing += [
                 name for name, dest in targets.items()
-                if dest.get("orca_session_id") == row["orca_session_id"]
+                if dest.get("source") != "role-alias"
+                and dest.get("orca_session_id") == row["orca_session_id"]
                 and dest["transport"] == row["transport"]
             ]
         if existing:
@@ -332,6 +416,7 @@ def reconcile(config, observations, archived, now):
                         policy["allow"] = sorted(set(policy["allow"]) | {e_alias})
     except ImportError:
         pass
+    sync_role_aliases(config, excluded)
     return seen
 
 
