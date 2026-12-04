@@ -1296,7 +1296,7 @@ class BridgeSmokeTest(unittest.TestCase):
             root = Path(tmp)
             state_dir = root / "state"
             state_dir.mkdir(mode=0o700)
-            key = base64.b64encode(os.urandom(32)).decode("ascii")
+            key = secrets.token_hex(32)
             cloud_tid = "6b1019c4-c048-83ee-86bb-5e1c4ac7c082"
             rid_parent = "d" * 32
 
