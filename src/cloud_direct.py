@@ -192,8 +192,53 @@ def enqueue(bridge_api, rid, destination):
     directory = bridge_api.ROOT / "cloud-outbox"
     directory.mkdir(mode=0o700, exist_ok=True)
     path = directory / (rid + ".json")
-    bridge_api.put(path, {"request_id": rid})
+    bridge_api.put(path, {"request_id": rid, "created": time.time(), "thread_id": destination.get("id")})
     return "queued_cloud"
+
+
+def _outbox_fifo_entries(directory):
+    entries = []
+    for path in directory.glob("*.json"):
+        if not bridge.REQUEST_ID.fullmatch(path.stem):
+            continue
+        created = None
+        thread_id = None
+        try:
+            meta = bridge.load(path)
+            if isinstance(meta, dict):
+                created = meta.get("created")
+                thread_id = meta.get("thread_id")
+            if created is None:
+                req_env = bridge.load(bridge.location("requests", path.stem))
+                created = req_env.get("data", {}).get("created")
+                if not thread_id:
+                    thread_id = (req_env.get("data", {}).get("destination") or {}).get("id")
+        except Exception:
+            pass
+        if not isinstance(created, (int, float)):
+            try:
+                created = path.stat().st_mtime
+            except OSError:
+                continue
+        entries.append((float(created), path.name, path, thread_id))
+    entries.sort(key=lambda item: (item[0], item[1]))
+    return entries
+
+
+async def drain_outbox(client, directory):
+    busy_threads = set()
+    for _, _, path, thread_id in _outbox_fifo_entries(directory):
+        if thread_id and thread_id in busy_threads:
+            continue
+        try:
+            done = await deliver(client, path.stem)
+        except (OSError, ValueError, KeyError, PermissionError):
+            deny(path.stem)
+            done = True
+        if done:
+            path.unlink(missing_ok=True)
+        elif thread_id:
+            busy_threads.add(thread_id)
 
 
 def deny(rid):
@@ -234,7 +279,10 @@ async def deliver(client, rid):
         is_no_reply = bool(data.get("no_reply"))
         is_return = bool(data.get("vice_return_of") or data.get("completion_of"))
         one_way = is_no_reply or is_return
-        ticket = cloud_inbox.issue_turn_lease(bridge, rid, target["id"], expires, can_reply=not one_way)
+        dispatch_exp = time.time() + bridge.DAY if not is_no_reply else None
+        ticket = cloud_inbox.issue_turn_lease(
+            bridge, rid, target["id"], expires, can_reply=not one_way, dispatch_expires=dispatch_exp
+        )
         notice = mailbox_notice(
             rid,
             "durable",
@@ -315,8 +363,8 @@ async def collect_cloud_replies(client):
         rows = conn.execute(
             "SELECT l.id, l.thread FROM cloud_turn_leases l "
             "JOIN desktop_mailbox m ON m.id = l.id "
-            "WHERE l.can_reply = 1 AND l.expires > ? AND m.reply IS NULL",
-            (now,),
+            "WHERE l.can_reply = 1 AND l.expires > ? AND m.expires > ? AND m.reply IS NULL",
+            (now, now),
         ).fetchall()
     if not rows:
         return
@@ -433,15 +481,7 @@ async def connected(config):
                     )
                 directory = bridge.ROOT / "cloud-outbox"
                 directory.mkdir(mode=0o700, exist_ok=True)
-                for path in sorted(directory.glob("*.json")):
-                    if bridge.REQUEST_ID.fullmatch(path.stem):
-                        try:
-                            done = await deliver(client, path.stem)
-                        except (OSError, ValueError, KeyError, PermissionError):
-                            deny(path.stem)
-                            done = True
-                        if done:
-                            path.unlink(missing_ok=True)
+                await drain_outbox(client, directory)
                 await collect_cloud_replies(client)
                 try:
                     await asyncio.wait_for(client.changed.wait(), 1.5)

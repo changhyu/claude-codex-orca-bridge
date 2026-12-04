@@ -10,7 +10,7 @@ import sqlite3
 import time
 import uuid
 
-from bridge_message import reply_excerpt
+from bridge_message import cloud_dispatch_proof, reply_excerpt
 from agent_mesh import VICE_ALIAS, VICE_THREAD
 import desktop_mailbox
 
@@ -173,8 +173,9 @@ def notify_returns(bridge, config):
             continue
 
 
-def issue_turn_lease(bridge, rid, thread, expires, *, can_reply):
+def issue_turn_lease(bridge, rid, thread, expires, *, can_reply, dispatch_expires=None):
     token = secrets.token_hex(32)
+    lease_expires = max(expires, dispatch_expires) if dispatch_expires is not None else expires
     with bridge.database("callback") as conn:
         conn.execute("""CREATE TABLE IF NOT EXISTS cloud_turn_leases (
             id TEXT PRIMARY KEY, thread TEXT NOT NULL, token_hash TEXT NOT NULL,
@@ -182,7 +183,7 @@ def issue_turn_lease(bridge, rid, thread, expires, *, can_reply):
         )""")
         conn.execute("DELETE FROM cloud_turn_leases WHERE expires <= ?", (time.time(),))
         conn.execute("INSERT OR REPLACE INTO cloud_turn_leases VALUES (?,?,?,?,?)",
-                     (rid, thread, bridge.token_hash(token), expires, can_reply))
+                     (rid, thread, bridge.token_hash(token), lease_expires, can_reply))
     return token
 
 
@@ -193,6 +194,18 @@ def _extract_bearer(authorization):
     if stripped[:7].lower() != "bearer ":
         return None
     return stripped[7:].strip().strip("\"'").rstrip(".,;)")
+
+
+def _extract_dispatch_credential(authorization):
+    if not isinstance(authorization, str):
+        return None
+    stripped = authorization.strip().strip("\"'")
+    lower = stripped.lower()
+    if lower.startswith("bridge-dispatch "):
+        return stripped[16:].strip().strip("\"'").rstrip(".,;)")
+    if lower.startswith("bearer "):
+        return stripped[7:].strip().strip("\"'").rstrip(".,;)")
+    return stripped.rstrip(".,;)") or None
 
 
 def active_turn_access(bridge, rid, method, token, body):
@@ -282,10 +295,10 @@ def access(bridge, method, path, authorization, body):
 
 
 def _verify_turn_lease(bridge, rid, authorization, *, require_dispatchable=True):
-    tok = _extract_bearer(authorization)
-    if not tok:
+    cred = _extract_dispatch_credential(authorization)
+    if not cred:
         raise PermissionError("Cloud inbox authorization required.")
-    if not bridge.TOKEN.fullmatch(tok):
+    if not bridge.TOKEN.fullmatch(cred):
         raise PermissionError("Invalid cloud inbox authorization.")
     with bridge.database("callback") as conn:
         desktop_mailbox.setup(conn)
@@ -293,11 +306,14 @@ def _verify_turn_lease(bridge, rid, authorization, *, require_dispatchable=True)
             "SELECT thread,token_hash,can_reply FROM cloud_turn_leases WHERE id=? AND expires>?",
             (rid, time.time()),
         ).fetchone()
-        if not row or not hmac.compare_digest(row[1], bridge.token_hash(tok)):
+        if not row:
+            raise PermissionError("Invalid cloud inbox authorization.")
+        expected_proof = cloud_dispatch_proof(rid, row[1])
+        if not (hmac.compare_digest(expected_proof, cred) or hmac.compare_digest(row[1], bridge.token_hash(cred))):
             raise PermissionError("Invalid cloud inbox authorization.")
         thread = row[0]
-        parent_data, _ = desktop_mailbox.request_data(bridge, rid, thread, conn, "durable")
-    if require_dispatchable and (parent_data.get("no_reply") or parent_data.get("vice_return_of") or parent_data.get("completion_of")):
+        parent_data, _ = desktop_mailbox.request_data(bridge, rid, thread, conn, "durable", allow_expired=True)
+    if require_dispatchable and parent_data.get("no_reply"):
         raise PermissionError("Invalid cloud inbox authorization.")
     return thread, parent_data
 

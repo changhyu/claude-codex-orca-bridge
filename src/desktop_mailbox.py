@@ -32,9 +32,9 @@ def discard(bridge, rid):
         conn.execute("DELETE FROM desktop_mailbox WHERE id=? AND reply IS NULL", (rid,))
 
 
-def request_data(bridge, rid, thread, conn, host="local"):
+def request_data(bridge, rid, thread, conn, host="local", *, allow_expired=False):
     row = conn.execute("SELECT thread,expires FROM desktop_mailbox WHERE id=?", (rid,)).fetchone()
-    if not row or row[0] != thread or row[1] <= time.time():
+    if not row or row[0] != thread or (not allow_expired and row[1] <= time.time()):
         raise ValueError("No received request for this Codex chat.")
     config = bridge.secret_file(bridge.BASE / "worker.json")
     envelope = bridge.load(bridge.location("requests", rid))

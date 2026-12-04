@@ -10,15 +10,18 @@ from bridge_settings import CALLBACK_ORIGIN
 CONNECTOR_FORWARD = re.compile(r"\ABridge-Forward: ([0-9a-f]{32}) ([0-9a-f]{64})\r?\n")
 BODY_SEPARATOR = "\n\nRequested message:\n"
 REQUEST_TAG = re.compile(
-    r"\A\[Bridge-Request:\s*(?P<id>[0-9a-f]{32})(?:[^\n\]]*)\]\r?\n"
+    r"\A\[Bridge-(?:Request|Return|Notice):\s*(?P<id>[0-9a-f]{32})(?:[^\n\]]*)\]\r?\n"
     r"(?:\[Delegate\] Bridge-Forward: (?P=id) [0-9a-f]{64}\r?\n)?"
+    r"(?:\[Cloud-Dispatch: [^\n\]]+\]\r?\n)?"
     r"(?:---\r?\n)?"
 )
 CREDENTIAL_LEAK_RE = re.compile(
     r"(?:\[Bridge-Reply\][^\n]*\bBearer\s+\S+"
+    r"|\[Cloud-Dispatch:[^\n]*\bX-Bridge-Dispatch:\s*\S+"
     r"|https?://[^\s/]+/v1/(?:orca-)?replies/[0-9a-f]{32}\b[^\n]*\bBearer\s+\S+"
-    r"|\bAuthorization\s*:\s*Bearer\s+[A-Za-z0-9._~+/=-]{20,}"
-    r"|\bBearer\s+[0-9a-fA-F]{48,}\b)",
+    r"|\bAuthorization\s*:\s*(?:Bearer|Bridge-Dispatch)\s+[A-Za-z0-9._~+/=-]{20,}"
+    r"|\bX-Bridge-Dispatch\s*:\s*[0-9a-fA-F]{48,}\b"
+    r"|\b(?:Bearer|Bridge-Dispatch)\s+[0-9a-fA-F]{48,}\b)",
     re.IGNORECASE,
 )
 SLIM = re.compile(
@@ -104,6 +107,11 @@ def reply_excerpt(reply, limit=12000):
 
 def connector_forward_proof(request_id, token_hash):
     return hmac.new(bytes.fromhex(token_hash), b"bridge-connector-forward:" + request_id.encode(),
+                    hashlib.sha256).hexdigest()
+
+
+def cloud_dispatch_proof(request_id, token_hash):
+    return hmac.new(bytes.fromhex(token_hash), b"bridge-cloud-dispatch:" + request_id.encode(),
                     hashlib.sha256).hexdigest()
 
 

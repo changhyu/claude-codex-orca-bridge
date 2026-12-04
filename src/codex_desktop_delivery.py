@@ -1,5 +1,6 @@
 """Deliver bridge input to the existing administrator thread via desktop IPC."""
 
+import hashlib
 import json
 import os
 from datetime import datetime, timedelta
@@ -9,6 +10,7 @@ import stat
 import struct
 import uuid
 
+from bridge_message import cloud_dispatch_proof
 from bridge_settings import CALLBACK_ORIGIN, CODEX_ADMIN_ALIAS, CODEX_ADMIN_THREAD
 
 
@@ -135,16 +137,24 @@ def turn_payload(request_id, message, thread_id=ADMIN_THREAD, *, cloud_admission
     }
 
 
-def mailbox_notice(request_id, host_id, return_only=False, *, cloud_ticket=None, continuation=False, no_reply=False, inline_body=None):
-    _ = cloud_ticket
+def mailbox_notice(request_id, host_id, return_only=False, *, cloud_ticket=None, cloud_dispatch=None, continuation=False, no_reply=False, inline_body=None):
     if host_id not in {"local", "durable"} or len(request_id) != 32 or uuid.UUID(hex=request_id).hex != request_id:
         raise ValueError("Invalid mailbox alert.")
+    dispatch_header = ""
+    if host_id == "durable" and not no_reply and (cloud_dispatch or cloud_ticket):
+        proof = cloud_dispatch or cloud_dispatch_proof(
+            request_id, hashlib.sha256(cloud_ticket.encode()).hexdigest()
+        )
+        dispatch_header = (
+            f"[Cloud-Dispatch: POST {CALLBACK_ORIGIN}/v1/inbox/{request_id}/dispatch"
+            f" | X-Bridge-Dispatch: {proof}]\n"
+        )
     if inline_body is not None:
         if no_reply:
             return f"[Bridge-Notice: {request_id} · 단방향 · 회신 불필요]\n{inline_body}"
         if return_only or continuation:
-            return f"[Bridge-Return: {request_id}]\n{inline_body}"
-        return f"[Bridge-Request: {request_id}]\n{inline_body}"
+            return f"[Bridge-Return: {request_id}]\n{dispatch_header}{inline_body}"
+        return f"[Bridge-Request: {request_id}]\n{dispatch_header}{inline_body}"
     if host_id == "local":
         cmd = f"orca-bridge terminal inbox --request {request_id} --json"
         if no_reply:

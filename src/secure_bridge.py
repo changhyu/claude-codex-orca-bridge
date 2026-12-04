@@ -983,12 +983,21 @@ class Callback(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(payload)
 
+    def _cloud_dispatch_auth(self):
+        dispatch_hdrs = self.headers.get_all("X-Bridge-Dispatch", [])
+        auth_hdrs = self.headers.get_all("Authorization", [])
+        if len(dispatch_hdrs) == 1 and not auth_hdrs:
+            return f"Bridge-Dispatch {dispatch_hdrs[0]}"
+        if len(auth_hdrs) == 1 and not dispatch_hdrs:
+            return auth_hdrs[0]
+        return None
+
     def handle_cloud_inbox_targets(self):
-        headers = self.headers.get_all("Authorization", [])
-        if len(headers) != 1:
-            return self._send_json(403, {"error": "forbidden", "message": "Authorization header required."})
+        auth = self._cloud_dispatch_auth()
+        if not auth:
+            return self._send_json(403, {"error": "forbidden", "message": "X-Bridge-Dispatch or Authorization header required."})
         try:
-            result = cloud_inbox.list_targets_from_turn(bridge_api, self.path, headers[0])
+            result = cloud_inbox.list_targets_from_turn(bridge_api, self.path, auth)
         except PermissionError as err:
             return self._send_json(403, {"error": "forbidden", "message": str(err)})
         except (OSError, sqlite3.Error):
@@ -996,9 +1005,9 @@ class Callback(BaseHTTPRequestHandler):
         return self._send_json(200, result)
 
     def handle_cloud_inbox_dispatch(self):
-        headers = self.headers.get_all("Authorization", [])
-        if len(headers) != 1:
-            return self._send_json(403, {"error": "forbidden", "message": "Authorization header required."})
+        auth = self._cloud_dispatch_auth()
+        if not auth:
+            return self._send_json(403, {"error": "forbidden", "message": "X-Bridge-Dispatch or Authorization header required."})
         try:
             if (self.headers.get("Transfer-Encoding") or self.headers.get_content_type() != "application/json"
                     or len(self.headers.get_all("Content-Length", [])) != 1):
@@ -1009,7 +1018,7 @@ class Callback(BaseHTTPRequestHandler):
             body = self.rfile.read(count)
             if len(body) != count:
                 raise ValueError("Truncated dispatch body.")
-            result = cloud_inbox.dispatch_from_turn(bridge_api, self.path, headers[0], body)
+            result = cloud_inbox.dispatch_from_turn(bridge_api, self.path, auth, body)
         except cloud_inbox.TargetUnavailableError as err:
             rid_m = cloud_inbox.DISPATCH_PATH.fullmatch(self.path)
             targets_url = f"/v1/inbox/{rid_m[1]}/targets" if rid_m else "/v1/inbox/<rid>/targets"

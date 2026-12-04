@@ -1090,8 +1090,11 @@ class BridgeSmokeTest(unittest.TestCase):
             cloud_ticket=ticket,
             inline_body="Check status.",
         )
-        self.assertEqual(req_inline, f"[Bridge-Request: {rid}]\nCheck status.")
+        self.assertTrue(req_inline.startswith(f"[Bridge-Request: {rid}]\n[Cloud-Dispatch: POST "))
+        self.assertTrue(req_inline.endswith("]\nCheck status."))
+        self.assertIn("X-Bridge-Dispatch: ", req_inline)
         self.assertNotIn("Bearer", req_inline)
+        self.assertNotIn(ticket, req_inline)
         self.assertNotIn("[회신 방법]", req_inline)
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -1604,6 +1607,147 @@ class BridgeSmokeTest(unittest.TestCase):
                 self.assertEqual(code_leak, 200)
                 self.assertTrue(resp_leak["result"]["isError"])
                 self.assertIn("[REDACTED-BRIDGE-TOKEN]", bridge_message.reply_excerpt("Result: " + fake_leak))
+
+    def test_cloud_dispatch_403_regression_continuation_ttl_and_fifo_outbox(self):
+        import asyncio
+        import hashlib
+        import time as _time
+        import bridge_message
+        import cloud_direct
+        import cloud_inbox
+        import codex_desktop_delivery
+        import desktop_mailbox
+        import secure_bridge
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state = root / "state"
+            state.mkdir(mode=0o700)
+            key = secrets.token_hex(32)
+            cloud_tid = "6b1019c4-c048-83ee-86bb-5e1c4ac7c082"
+            other_tid = "77777777-c048-83ee-86bb-5e1c4ac7c099"
+            cloud_dest = {
+                "transport": "codex-desktop", "host": "durable", "id": cloud_tid,
+                "provider": "codex", "available": True, "cloud_live": True,
+            }
+            other_dest = {
+                "transport": "codex-desktop", "host": "durable", "id": other_tid,
+                "provider": "codex", "available": True, "cloud_live": True,
+            }
+            local_dest = {
+                "transport": "orca-chat", "host": "local", "id": "orca_session_id:agy-live",
+                "orca_session_id": "agy-live", "provider": "antigravity", "available": True,
+            }
+            worker_cfg = {
+                "https_origin": "https://bridge.example.com",
+                "cloud_direct": {"enabled": True, "account_fingerprint": "fp"},
+                "clients": {"codex": {"key": key, "allow": ["codex-cloud-vp", "codex-cloud-other", "local-vp"], "label": "Bridge"}},
+                "targets": {"codex-cloud-vp": cloud_dest, "codex-cloud-other": other_dest, "local-vp": local_dest},
+            }
+            secure_bridge.put(root / "worker.json", worker_cfg)
+            (root / "worker.json").chmod(0o600)
+
+            with patch.object(secure_bridge, "BASE", root), patch.object(secure_bridge, "ROOT", state), \
+                    patch.object(cloud_direct, "bridge", secure_bridge):
+                secure_bridge.ensure_state()
+                now = _time.time()
+
+                # 1) Continuation (vice_return_of) turn past 4h reply deadline still allows 24h dispatch via dispatch_proof
+                rid_ret = "9" * 32
+                req_ret = {
+                    "request_id": rid_ret, "client": "codex", "target": "codex-cloud-vp",
+                    "created": now - 18000.0, "message": "[작업 회신] local-vp · replied",
+                    "vice_return_of": "8" * 32,
+                    "destination": secure_bridge.destination_identity(cloud_dest),
+                }
+                secure_bridge.put(secure_bridge.location("requests", rid_ret), {"data": req_ret, "signature": secure_bridge.mac(key, req_ret)})
+                # Reply deadline already expired 1h ago, but 24h dispatch lease is still valid
+                self.assertTrue(desktop_mailbox.prepare(secure_bridge, rid_ret, cloud_tid, now - 3600.0))
+                ticket = cloud_inbox.issue_turn_lease(
+                    secure_bridge, rid_ret, cloud_tid, now - 3600.0, can_reply=False, dispatch_expires=now + 80000.0
+                )
+                proof = bridge_message.cloud_dispatch_proof(rid_ret, hashlib.sha256(ticket.encode()).hexdigest())
+
+                ret_notice = codex_desktop_delivery.mailbox_notice(
+                    rid_ret, "durable", return_only=True, continuation=True, cloud_ticket=ticket, inline_body="Result body"
+                )
+                self.assertIn(f"X-Bridge-Dispatch: {proof}", ret_notice)
+                self.assertNotIn("Bearer", ret_notice)
+                self.assertEqual(bridge_message.normalize_message(ret_notice), "Result body")
+                with self.assertRaises(ValueError):
+                    bridge_message.reject_credential_leak(f"Echoing X-Bridge-Dispatch: {proof}")
+
+                # Dispatch proof CANNOT be used on /v1/inbox/<rid> reply endpoint
+                with self.assertRaises(PermissionError):
+                    cloud_inbox.access(secure_bridge, "POST", f"/v1/inbox/{rid_ret}", f"Bearer {proof}", b"spoof")
+
+                # Dispatch proof WORKS via Bridge-Dispatch (X-Bridge-Dispatch) and Bearer fallback on /targets & /dispatch
+                tlist = cloud_inbox.list_targets_from_turn(secure_bridge, f"/v1/inbox/{rid_ret}/targets", f"Bridge-Dispatch {proof}")
+                self.assertIn("local-vp", {t["alias"] for t in tlist["targets"]})
+                disp1 = cloud_inbox.dispatch_from_turn(
+                    secure_bridge,
+                    f"/v1/inbox/{rid_ret}/dispatch",
+                    f"Bridge-Dispatch {proof}",
+                    json.dumps({"target": "local-vp", "message": "follow-up 1"}).encode("utf-8"),
+                )
+                self.assertEqual(disp1["target"], "local-vp")
+                disp2 = cloud_inbox.dispatch_from_turn(
+                    secure_bridge,
+                    f"/v1/inbox/{rid_ret}/dispatch",
+                    f"Bearer {proof}",
+                    json.dumps({"target": "local-vp", "message": "follow-up 2"}).encode("utf-8"),
+                )
+                self.assertEqual(disp2["target"], "local-vp")
+
+                # 2) FIFO cloud-outbox ordering & per-thread busy head-of-line preservation
+                # 'ffff...' is created FIRST (older), '0000...' is created SECOND (newer, alphabetically smaller!),
+                # 'aaaa...' targets a different idle thread and is not blocked when codex-cloud-vp is busy.
+                rid_older = "f" * 32
+                rid_newer = "0" * 31 + "1"
+                rid_other = "a" * 32
+                for rid_i, tgt_alias, tgt_dest, ts in [
+                    (rid_older, "codex-cloud-vp", cloud_dest, now - 30.0),
+                    (rid_newer, "codex-cloud-vp", cloud_dest, now - 10.0),
+                    (rid_other, "codex-cloud-other", other_dest, now - 5.0),
+                ]:
+                    rdata = {
+                        "request_id": rid_i, "client": "codex", "target": tgt_alias,
+                        "created": ts, "message": f"msg-{rid_i[:4]}",
+                        "destination": secure_bridge.destination_identity(tgt_dest),
+                    }
+                    secure_bridge.put(secure_bridge.location("requests", rid_i), {"data": rdata, "signature": secure_bridge.mac(key, rdata)})
+                    secure_bridge.audit(rid_i, "codex", tgt_alias, "queued_cloud")
+                    (state / "cloud-outbox").mkdir(mode=0o700, exist_ok=True)
+                    secure_bridge.put(state / "cloud-outbox" / f"{rid_i}.json", {"request_id": rid_i, "created": ts, "thread_id": tgt_dest["id"]})
+
+                delivered_order = []
+                vp_busy = {"flag": True}
+
+                class OutboxWsClient:
+                    async def call(self, method, params):
+                        if method == "thread/read":
+                            tid_p = params["threadId"]
+                            if tid_p == cloud_tid and vp_busy["flag"]:
+                                return {"thread": {"status": {"type": "inProgress"}}}
+                            return {"thread": {"status": {"type": "idle"}}}
+                        if method == "turn/start":
+                            delivered_order.append((params["threadId"], params["input"][0]["text"].splitlines()[0]))
+                            if params["threadId"] == cloud_tid:
+                                vp_busy["flag"] = True
+                            return {"turn": {"id": "t-ok"}}
+                        raise AssertionError(method)
+
+                # Sweep 1: codex-cloud-vp is busy -> neither older nor newer fires; codex-cloud-other (idle) fires!
+                asyncio.run(cloud_direct.drain_outbox(OutboxWsClient(), state / "cloud-outbox"))
+                self.assertEqual(len(delivered_order), 1)
+                self.assertEqual(delivered_order[0][0], other_tid)
+
+                # Sweep 2: codex-cloud-vp becomes idle -> rid_older ('ffff...') MUST fire BEFORE rid_newer ('0000...1')!
+                vp_busy["flag"] = False
+                asyncio.run(cloud_direct.drain_outbox(OutboxWsClient(), state / "cloud-outbox"))
+                self.assertEqual(len(delivered_order), 2)
+                self.assertIn(rid_older, delivered_order[1][1])
+                self.assertTrue((state / "cloud-outbox" / f"{rid_newer}.json").exists())
 
 
 if __name__ == "__main__":
