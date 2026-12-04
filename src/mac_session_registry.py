@@ -313,6 +313,17 @@ def reconcile(config, observations, archived, now):
         ]
         allowed += [alias for alias in seen if targets[alias].get("available")]
         policy["allow"] = sorted(set(allowed))
+    try:
+        from ephemeral_runner import EPHEMERAL_TARGETS
+
+        for e_alias, e_dest in EPHEMERAL_TARGETS.items():
+            if e_alias not in excluded:
+                targets[e_alias] = dict(e_dest)
+                for policy in config["clients"].values():
+                    if e_alias not in policy["allow"]:
+                        policy["allow"] = sorted(set(policy["allow"]) | {e_alias})
+    except ImportError:
+        pass
     return seen
 
 

@@ -27,6 +27,7 @@ Cloud AI coding sessions and local multi-agent terminals operate in separate san
   - **Claude.app (`claude-app`)**: Scans `~/Library/Application Support/Claude/claude-code-sessions/**/local_*.json` directly and resumes via `claude -p --resume <id>` with direct stdout reply capture and immediate `kqueue` wakeup.
   - **Codex (`codex-desktop`)**: Scans `~/.codex/state_*.sqlite`, registers local stdio MCP (`codex mcp add`), and delivers via `codex queue --resume` with automatic fallback to `codex exec resume`.
   - **Gemini / Antigravity (`gemini-app`)**: Scans `~/.gemini/antigravity-cli/conversation_summaries.db` (read-only) and resumes via `agy --resume <id> --print ...` with direct stdout reply capture.
+  - **Ephemeral Auto-Close Sessions (`ephemeral-*` & `run-once`)**: Send one-shot tasks to `ephemeral-claude`, `ephemeral-codex`, `ephemeral-gemini`, or `ephemeral-orca` (or `bridge-ctl run-once <provider> "<prompt>"`) — spawns a fresh local worker, returns the reply, and automatically closes/cleans up the session and tab on completion.
   - **Lightweight Controller (`scripts/bridge-ctl`)**: Toggle between local-only single-worker mode (`bridge-ctl on`, 0 ports/tunnels/browsers) and full cloud bidirectional mode (`bridge-ctl on --cloud`: `worker` + `callback` + `tunnel` + `cloud-direct`).
 - **Process-Incarnation Pinned Orca Routing**: Verifies both terminal `handle` and process `incarnationId` so messages are never misrouted if a terminal restarts.
 
@@ -91,6 +92,7 @@ Add `src/agent_mesh_mcp.py` or `src/secure_mcp.py` to your MCP config (see [exam
   - **Claude.app (`claude-app`)**: 로컬 세션 JSON 직접 스캔 → `claude -p --resume <id>` stdout 직결 회신 수집 + `kqueue` 즉시 깨우기.
   - **Codex (`codex-desktop`)**: `~/.codex/state_*.sqlite` 직접 스캔 + 로컬 stdio MCP (`codex mcp add`) + `codex queue --resume` (실패 시 `codex exec resume` 자동 fallback).
   - **Gemini / Antigravity (`gemini-app`)**: `~/.gemini/antigravity-cli/conversation_summaries.db` 읽기 전용 스캔 → `agy --resume <id> --print ...` stdout 직결 회신 수집.
+  - **일회용 자동종료 임시 세션 (`ephemeral-*` & `run-once`)**: 사전 세션 등록 없이 `ephemeral-claude`, `ephemeral-codex`, `ephemeral-gemini`, `ephemeral-orca` 별칭(또는 `bridge-ctl run-once`)으로 작업을 보내면 즉석에서 임시 세션을 띄워 결과만 회수한 뒤 **완료 즉시 프로세스 종료·임시 대화 삭제·Orca 탭 닫기**까지 자동 수행합니다.
   - **초경량 통합 제어기 (`scripts/bridge-ctl`)**: 로컬 전용 단일 워커 모드(`bridge-ctl on`, 포트·터널·브라우저 0개)와 클라우드 양방향 모드(`bridge-ctl on --cloud`: `worker` + `callback` + `tunnel` + `cloud-direct`)를 한 명령으로 전환합니다.
 - **Orca 터미널 프로세스 Incarnation 고정**: 로컬 및 페어링된 Orca 에이전트 터미널의 `handle`과 `incarnationId`를 함께 검증하여, 터미널 재시작 시 다른 세션으로 오배송되는 문제를 차단합니다.
 
@@ -147,6 +149,7 @@ flowchart LR
 │   └── bridge-ctl                 # 초경량 로컬/클라우드 전환 제어기 (on / on --cloud / off / sync / status)
 ├── src/
 │   ├── secure_bridge.py           # 메인 CLI (configure, worker, callback, list-orca, read, reply)
+│   ├── ephemeral_runner.py        # 4대 플랫폼 일회용 실행·자동 종료·자동 정리 (ephemeral-*)
 │   ├── mac_session_registry.py    # 브라우저 없는 디스크 직접 스캔 (Claude.app / Codex / Gemini·agy / Orca)
 │   ├── codex_queue_delivery.py    # Codex queue --resume 배달 + exec resume 로컬 CLI fallback
 │   ├── cloud_direct.py            # OpenAI Codex Cloud WebSocket 직결 클라이언트 (브라우저 0개)
@@ -256,6 +259,9 @@ ingress:
 ./scripts/bridge-ctl rename <alias> <new_name>
 ./scripts/bridge-ctl remove <alias>
 ./scripts/bridge-ctl launch-orca <antigravity|claude|codex> [worktree] [prompt]
+
+# 일회용 임시 세션 실행 후 완료 즉시 자동 종료·삭제 (MCP에서도 target: ephemeral-claude|codex|gemini|orca 사용 가능)
+./scripts/bridge-ctl run-once <claude|codex|gemini|orca> "<작업 지시>" [cwd]
 ```
 
 Codex CLI 로컬 stdio MCP 등록 예시:

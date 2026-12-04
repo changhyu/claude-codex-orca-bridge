@@ -250,6 +250,31 @@ def _spawn_cli_reply(rid, token, cmd, cwd, *, stdin_text=None, timeout=300):
 
 
 def forward(rid, target, label, message, token, config, *, completion=False, forward_by_reply=False, allow_forward=False):
+    if target["transport"] == "ephemeral":
+        import ephemeral_runner
+
+        provider = target.get("provider")
+        prompt = message if completion else f"[Bridge from {label}]\n{message}"
+        cwd = Path(target.get("cwd") or PROJECT_DIR)
+        if not cwd.is_dir():
+            cwd = PROJECT_DIR if PROJECT_DIR.is_dir() else BASE
+
+        def _run_ephemeral():
+            try:
+                reply = ephemeral_runner.run_ephemeral(provider, prompt, cwd=cwd, env=_cli_env())
+            except Exception:  # noqa: BLE001
+                return
+            if not completion and token and reply:
+                encoded = reply.encode("utf-8")
+                if len(encoded) > LIMIT:
+                    reply = encoded[:LIMIT].decode("utf-8", "ignore")
+                try:
+                    receive(rid, token, "orca", reply)
+                except (OSError, sqlite3.Error, ValueError):
+                    return
+
+        threading.Thread(target=_run_ephemeral, name=f"ephemeral-{rid[:8]}", daemon=True).start()
+        return "input_accepted"
     if target["transport"] == "claude-app":
         prompt = message if completion else f"[Bridge from {label}]\n{message}"
         cwd = Path(target.get("cwd") or PROJECT_DIR)
@@ -314,6 +339,11 @@ def forward(rid, target, label, message, token, config, *, completion=False, for
 
 
 def check_target(target, config):
+    if target["transport"] == "ephemeral":
+        return (
+            target.get("available") is not False
+            and target.get("provider") in {"claude", "codex", "gemini", "orca"}
+        )
     if target["transport"] == "claude-app":
         return (
             not (target.get("mac_auto_managed") and target.get("available") is False)
@@ -539,7 +569,7 @@ def process(path, config, envelope=None):
                           or data.get("delegation_return_of") or data.get("paired_directory_of")
                           or data.get("no_reply") is True or default_claude_one_way)
         transport = destination["transport"]
-        if transport in ("orca-chat", "claude-app", "gemini-app"):
+        if transport in ("orca-chat", "claude-app", "gemini-app", "ephemeral"):
             transport = "orca"
         if transport == "orca" and destination.get("host") not in (None, "local"):
             transport = "orca-remote"

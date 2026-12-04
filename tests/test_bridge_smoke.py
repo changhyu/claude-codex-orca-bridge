@@ -524,7 +524,7 @@ class BridgeSmokeTest(unittest.TestCase):
             self.assertEqual(len(seen), 2)
             transports = {cfg["targets"][a]["transport"]: cfg["targets"][a]["delivery_path"] for a in seen}
             self.assertEqual(transports, {"claude-app": "claude_app_cli", "gemini-app": "gemini_app_cli"})
-            self.assertEqual(set(cfg["clients"]["agent"]["allow"]), seen)
+            self.assertTrue(seen.issubset(set(cfg["clients"]["agent"]["allow"])))
 
     def test_claude_app_and_gemini_app_direct_cli_reply_capture(self):
         import importlib
@@ -837,6 +837,68 @@ class BridgeSmokeTest(unittest.TestCase):
             self.assertIn("keep-me", after["mcpServers"])
             self.assertNotIn("agent-bridge-test", after["mcpServers"])
             self.assertTrue(wpath.is_file())
+
+    def test_ephemeral_four_platforms_auto_close_and_clean(self):
+        import ephemeral_runner
+        import mac_session_registry
+
+        # 1) reconcile automatically registers all 4 builtin ephemeral-* aliases
+        cfg = {"targets": {}, "clients": {"agent": {"allow": []}}}
+        mac_session_registry.reconcile(cfg, [], set(), 1700000000.0)
+        for alias in ("ephemeral-claude", "ephemeral-codex", "ephemeral-gemini", "ephemeral-orca"):
+            self.assertIn(alias, cfg["targets"])
+            self.assertIn(alias, cfg["clients"]["agent"]["allow"])
+
+        # 2) Claude: --no-session-persistence
+        with patch("ephemeral_runner.subprocess.run") as m_run:
+            m_run.return_value = subprocess.CompletedProcess(["claude"], 0, "CLAUDE_EPH", "")
+            self.assertEqual(ephemeral_runner.run_ephemeral("claude", "hi"), "CLAUDE_EPH")
+            self.assertIn("--no-session-persistence", m_run.call_args[0][0])
+
+        # 3) Codex: exec --ephemeral -o <tmp> (and deletes temp file)
+        seen_out = []
+
+        def fake_codex(cmd, **kwargs):
+            out_idx = cmd.index("-o") + 1
+            seen_out.append(Path(cmd[out_idx]))
+            Path(cmd[out_idx]).write_text("CODEX_EPH\n", encoding="utf-8")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        with patch("ephemeral_runner.subprocess.run", side_effect=fake_codex):
+            self.assertEqual(ephemeral_runner.run_ephemeral("codex", "hi"), "CODEX_EPH")
+        self.assertFalse(seen_out[0].exists())
+
+        # 4) Gemini: --print --output-format json -> conversations clean -y <cid>
+        gem_cid = "aaaaaaaa-1111-2222-3333-bbbbbbbbbbbb"
+        gem_calls = []
+
+        def fake_gem(cmd, **kwargs):
+            gem_calls.append(cmd)
+            if "--print" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, json.dumps({"conversation_id": gem_cid, "response": "GEM_EPH\n"}), "")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        with patch("ephemeral_runner.subprocess.run", side_effect=fake_gem):
+            self.assertEqual(ephemeral_runner.run_ephemeral("gemini", "hi"), "GEM_EPH")
+        self.assertEqual(gem_calls[1][1:], ["conversations", "clean", "-y", gem_cid])
+
+        # 5) Orca: terminal create -> terminal wait --for exit -> terminal close --tab in finally
+        orca_calls = []
+
+        def fake_orca(cmd, **kwargs):
+            orca_calls.append(cmd)
+            if cmd[1:3] == ["terminal", "create"]:
+                # Populate the output file referenced in --command
+                m = re.search(r"> ('[^']+'|\S+); exit", cmd[cmd.index("--command") + 1])
+                out_p = Path(m.group(1).strip("'"))
+                out_p.write_text("ORCA_EPH\n", encoding="utf-8")
+                return subprocess.CompletedProcess(cmd, 0, json.dumps({"result": {"terminal": {"handle": "term_demo123"}}}), "")
+            return subprocess.CompletedProcess(cmd, 0, "{}", "")
+
+        with patch("ephemeral_runner.subprocess.run", side_effect=fake_orca):
+            self.assertEqual(ephemeral_runner.run_ephemeral("orca", "hi"), "ORCA_EPH")
+        self.assertEqual([c[1:3] for c in orca_calls], [["terminal", "create"], ["terminal", "wait"], ["terminal", "close"]])
+        self.assertIn("--tab", orca_calls[2])
 
 
 if __name__ == "__main__":
