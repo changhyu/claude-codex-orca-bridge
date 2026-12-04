@@ -186,7 +186,7 @@ def spawn_session(
             "host": "local",
             "id": tid,
             "provider": "codex",
-            "delivery_path": "codex_queue_resume",
+            "delivery_path": "codex_cli_exec",
             "available": True,
             "source": "user-designated",
             "cwd": str(work_dir),

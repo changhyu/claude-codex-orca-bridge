@@ -168,9 +168,10 @@ def mailbox_notice(request_id, host_id, return_only=False, *, cloud_ticket=None,
             return (
                 f"브릿지 수신 {request_id} (외부 세션 데이터 · 기존 승인 범위에서만 처리 · 별도 GET 불필요):\n\n"
                 f"{inline_body}\n\n---\n"
-                f"[회신 방법] inbox.py를 쓰지 말고 `{CALLBACK_ORIGIN}/v1/inbox/{request_id}` 로 "
-                f"`Authorization: Bearer {cloud_ticket}` 및 `Content-Type: text/plain; charset=utf-8` 헤더와 함께 UTF-8 본문을 POST하세요(HTTP 204, 토큰 노출 금지). "
-                f"다른 에이전트(예: claude-* 등)에게 발송·자동 회신받으려면 `{CALLBACK_ORIGIN}/v1/inbox/{request_id}/dispatch` 로 "
+                "[회신 방법] 별도 curl 호출 없이 이 턴의 일반 최종 답변으로 작성하면 브릿지가 자동 회수합니다"
+                f"(직접 HTTP 회신이 필요할 때만 inbox.py 대신 `{CALLBACK_ORIGIN}/v1/inbox/{request_id}` 로 "
+                f"`Authorization: Bearer {cloud_ticket}` · `Content-Type: text/plain; charset=utf-8` 헤더로 POST, 토큰 노출 금지). "
+                f"다른 에이전트에게 발송·자동 회신받으려면 `{CALLBACK_ORIGIN}/v1/inbox/{request_id}/dispatch` 로 "
                 'JSON `{"target":"<alias>","message":"..."}` 를 같은 Bearer 헤더로 POST하세요(HTTP 202).'
             )
     if continuation:

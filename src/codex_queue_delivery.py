@@ -65,6 +65,66 @@ def deliver(bridge, rid, destination, created, *, no_reply=False, model=None, ef
 
     if not desktop_mailbox.prepare(bridge, rid, destination["id"], created + bridge.CLOUD_REPLY_TTL):
         return "target_denied"
+    if destination.get("delivery_path") == "codex_cli_exec" or destination.get("index_source") == "exec":
+        import tempfile, threading, time
+
+        cwd = Path(destination.get("cwd") or PROJECT_DIR)
+        if not cwd.is_dir():
+            cwd = PROJECT_DIR if PROJECT_DIR.is_dir() else Path.home()
+        raw_msg = ""
+        sender_label = "bridge"
+        try:
+            env_req = bridge.load(bridge.location("requests", rid))
+            cfg_full = config or bridge.secret_file(bridge.BASE / "worker.json")
+            pol = cfg_full["clients"][env_req["data"]["client"]]
+            verified = bridge.verify(env_req, pol["key"])
+            raw_msg = verified.get("message", "")
+            sender_label = pol.get("label", "bridge")
+        except Exception:
+            return "delivery_unknown"
+        prompt_text = raw_msg if no_reply else f"[Bridge from {sender_label}]\n{raw_msg}"
+        cli_env = bridge._cli_env() if hasattr(bridge, "_cli_env") else os.environ.copy()
+
+        def _run_codex_cli():
+            fd, out_file = tempfile.mkstemp(prefix="bridge-codex-cli-reply-", suffix=".txt")
+            os.close(fd)
+            try:
+                res = subprocess.run(
+                    [
+                        CODEX_CLI, "exec", "resume", "--skip-git-repo-check",
+                        *codex_cli_args(prefs.get("model"), prefs.get("effort")),
+                        "-o", out_file, destination["id"], "-",
+                    ],
+                    input=prompt_text,
+                    text=True,
+                    cwd=cwd,
+                    env=cli_env,
+                    capture_output=True,
+                    timeout=300,
+                )
+                reply = Path(out_file).read_text(encoding="utf-8", errors="replace").strip()
+                if not reply and (res.stdout or "").strip():
+                    reply = res.stdout.strip()
+                if not no_reply and reply:
+                    encoded = reply.encode("utf-8")
+                    if len(encoded) > bridge.LIMIT:
+                        reply = encoded[:bridge.LIMIT].decode("utf-8", "ignore")
+                    bridge.validate_message(reply)
+                    with bridge.database("callback") as conn:
+                        desktop_mailbox.setup(conn)
+                        conn.execute(
+                            "UPDATE desktop_mailbox SET reply=? WHERE id=? AND reply IS NULL AND expires>?",
+                            (reply, rid, time.time()),
+                        )
+                    if hasattr(bridge, "wake_worker"):
+                        bridge.wake_worker()
+            except Exception:
+                return
+            finally:
+                Path(out_file).unlink(missing_ok=True)
+
+        threading.Thread(target=_run_codex_cli, name=f"codex-cli-{rid[:8]}", daemon=True).start()
+        return "queued_desktop"
     mailbox_cmd = f"{sys.executable} -B {bridge.BASE / 'desktop_mailbox.py'} --thread {destination['id']}"
     if no_reply:
         body_text = ""

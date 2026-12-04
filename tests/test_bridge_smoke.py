@@ -1194,6 +1194,95 @@ class BridgeSmokeTest(unittest.TestCase):
         bridge_admin.changes(worker, client, {"action": "set_defaults", "effort": "default"})
         self.assertEqual(model_prefs.resolve_prefs(worker, worker["targets"]["cli-claude"])["provider_effort"], "medium")
 
+    def test_cloud_direct_websocket_reply_collection_and_codex_cli_exec_direct_reply(self):
+        import asyncio
+        import cloud_direct
+        import cloud_inbox
+        import codex_queue_delivery
+        import desktop_mailbox
+        import secure_bridge
+
+        rid_cloud = "c" * 32
+        rid_cli = "d" * 32
+        cloud_tid = "99999999-aaaa-bbbb-cccc-dddddddddddd"
+        cli_tid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state_dir = root / "state"
+            state_dir.mkdir(mode=0o700)
+            key = secrets.token_hex(32)
+            cloud_dest = {"transport": "codex-desktop", "host": "durable", "id": cloud_tid, "cloud_live": True, "available": True}
+            cli_dest = {"transport": "codex-desktop", "host": "local", "id": cli_tid, "delivery_path": "codex_cli_exec", "cwd": tmp, "available": True}
+            worker_cfg = {
+                "https_origin": "https://bridge.example.com",
+                "cloud_direct": {"enabled": True},
+                "clients": {"codex": {"key": key, "allow": ["codex-cloud-peer", "codex-cli-peer"], "label": "Bridge"}},
+                "targets": {"codex-cloud-peer": cloud_dest, "codex-cli-peer": cli_dest},
+            }
+            wfile = root / "worker.json"
+            wfile.write_text(json.dumps(worker_cfg), encoding="utf-8")
+            os.chmod(wfile, 0o600)
+
+            with patch.object(secure_bridge, "BASE", root), patch.object(secure_bridge, "ROOT", state_dir), \
+                    patch.object(cloud_direct, "bridge", secure_bridge):
+                secure_bridge.ensure_state()
+
+                # 1) Codex Cloud final_answer is automatically harvested over WebSocket without HTTP POST
+                req_cloud = {
+                    "request_id": rid_cloud, "client": "codex", "target": "codex-cloud-peer",
+                    "created": 1700000000.0, "message": "ping cloud",
+                    "destination": secure_bridge.destination_identity(cloud_dest),
+                }
+                secure_bridge.put(secure_bridge.location("requests", rid_cloud), {"data": req_cloud, "signature": secure_bridge.mac(key, req_cloud)})
+                expires = 4102444800.0
+                self.assertTrue(desktop_mailbox.prepare(secure_bridge, rid_cloud, cloud_tid, expires))
+                cloud_inbox.issue_turn_lease(secure_bridge, rid_cloud, cloud_tid, expires, can_reply=True)
+
+                class FakeWsClient:
+                    async def call(self, method, params):
+                        if method == "thread/read":
+                            return {"thread": {"status": {"type": "idle"}}}
+                        if method == "thread/turns/list":
+                            return {"data": [{"id": "turn-1", "status": "completed"}]}
+                        if method == "thread/items/list":
+                            return {"data": [
+                                {"turnId": "turn-1", "item": {"type": "userMessage", "content": [{"type": "text", "text": f"수신 {rid_cloud}"}]}},
+                                {"turnId": "turn-1", "item": {"type": "agentMessage", "phase": "final_answer", "text": "WS-COLLECTED-PONG"}},
+                            ]}
+                        raise AssertionError(method)
+
+                asyncio.run(cloud_direct.collect_cloud_replies(FakeWsClient()))
+                with secure_bridge.database("callback") as con:
+                    row = con.execute("SELECT reply FROM desktop_mailbox WHERE id=?", (rid_cloud,)).fetchone()
+                self.assertEqual(row, ("WS-COLLECTED-PONG",))
+
+                # 2) Standalone Codex CLI (codex_cli_exec) captures stdout/-o reply directly without desktop_mailbox CLI calls
+                req_cli = {
+                    "request_id": rid_cli, "client": "codex", "target": "codex-cli-peer",
+                    "created": 1700000000.0, "message": "ping local cli",
+                    "destination": secure_bridge.destination_identity(cli_dest),
+                }
+                secure_bridge.put(secure_bridge.location("requests", rid_cli), {"data": req_cli, "signature": secure_bridge.mac(key, req_cli)})
+
+                def fake_cli_resume(cmd, **kwargs):
+                    out_file = cmd[cmd.index("-o") + 1]
+                    Path(out_file).write_text("LOCAL-CLI-DIRECT-PONG", encoding="utf-8")
+                    return subprocess.CompletedProcess(cmd, 0, "", "")
+
+                import time as _time
+                with patch("codex_queue_delivery.subprocess.run", side_effect=fake_cli_resume):
+                    st = codex_queue_delivery.deliver(secure_bridge, rid_cli, cli_dest, _time.time(), config=worker_cfg)
+                    self.assertEqual(st, "queued_desktop")
+                    for _ in range(20):
+                        with secure_bridge.database("callback") as con:
+                            r = con.execute("SELECT reply FROM desktop_mailbox WHERE id=?", (rid_cli,)).fetchone()
+                        if r and r[0]:
+                            break
+                        import time as _t
+                        _t.sleep(0.05)
+                self.assertEqual(r, ("LOCAL-CLI-DIRECT-PONG",))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -66,8 +66,8 @@ All local agents share the `agent-bridge` Stdio MCP server:
 
 ## 3. Replying as a Recipient
 
-- **`claude-app` · `gemini-app` · `ephemeral-*`**: Output your normal assistant response; stdout is captured automatically as the bridge reply.
-- **Local Codex (`desktop_mailbox`)**: Read via `python3 -B .../desktop_mailbox.py <REQUEST_ID>` and pipe your UTF-8 answer to `--reply`.
+- **`claude-app` · `gemini-app` · standalone `codex-cli` · `codex-cloud` · `ephemeral-*`**: Output your normal assistant response; stdout / WebSocket `final_answer` is captured automatically as the bridge reply (no `curl` call required).
+- **Interactive Local Codex (`desktop_mailbox`)**: Read via `python3 -B .../desktop_mailbox.py --thread <ID> <REQUEST_ID>` and pipe your UTF-8 answer to `--reply`.
 - **Orca Chat / Terminal**: Read via `python3 .../secure_bridge.py read <RID> <TOKEN>` and pipe your answer to `reply <RID> <TOKEN>`.
 
 ---

@@ -402,7 +402,7 @@ def dispatch_desktop(rid, client, target, key, message, created, destination, cl
     if time.time() - created > TTL:
         publish(rid, client, target, "reply_expired", key)
         return
-    if destination.get("mac_auto_managed") or destination.get("delivery_path") in {"codex_queue_resume", "cloud_direct_queue"}:
+    if destination.get("mac_auto_managed") or destination.get("delivery_path") in {"codex_queue_resume", "codex_cli_exec", "cloud_direct_queue"}:
         import codex_queue_delivery
 
         one_way = bool(return_only or direct_notification)

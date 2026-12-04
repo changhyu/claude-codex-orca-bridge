@@ -294,6 +294,83 @@ async def deliver(client, rid):
     return True
 
 
+async def collect_cloud_replies(client):
+    import desktop_mailbox
+
+    now = time.time()
+    with bridge.database("callback") as conn:
+        desktop_mailbox.setup(conn)
+        conn.execute("""CREATE TABLE IF NOT EXISTS cloud_turn_leases (
+            id TEXT PRIMARY KEY, thread TEXT NOT NULL, token_hash TEXT NOT NULL,
+            expires REAL NOT NULL, can_reply INTEGER NOT NULL
+        )""")
+        rows = conn.execute(
+            "SELECT l.id, l.thread FROM cloud_turn_leases l "
+            "JOIN desktop_mailbox m ON m.id = l.id "
+            "WHERE l.can_reply = 1 AND l.expires > ? AND m.reply IS NULL",
+            (now,),
+        ).fetchall()
+    if not rows:
+        return
+    by_thread = {}
+    for rid, thread in rows:
+        by_thread.setdefault(thread, []).append(rid)
+    woke = False
+    for thread, rids in by_thread.items():
+        try:
+            t = (await client.call("thread/read", {"threadId": thread, "includeTurns": False}))["thread"]
+            if t.get("status", {}).get("type") != "idle":
+                continue
+            turns = (await client.call("thread/turns/list", {"threadId": thread, "limit": 8})).get("data", [])
+            completed = {tr["id"] for tr in turns if isinstance(tr, dict) and tr.get("status") == "completed" and tr.get("id")}
+            if not completed:
+                continue
+            items = (await client.call("thread/items/list", {"threadId": thread, "limit": 30})).get("data", [])
+        except Exception:
+            continue
+        for rid in rids:
+            matched_turn = None
+            for entry in items:
+                tid = entry.get("turnId")
+                it = entry.get("item") or {}
+                if tid in completed and it.get("type") == "userMessage" and rid in json.dumps(it.get("content", []), ensure_ascii=False):
+                    matched_turn = tid
+                    break
+            if not matched_turn:
+                continue
+            final_text = None
+            fallback_text = None
+            for entry in items:
+                if entry.get("turnId") != matched_turn:
+                    continue
+                it = entry.get("item") or {}
+                if it.get("type") == "agentMessage" and isinstance(it.get("text"), str) and it["text"].strip():
+                    if it.get("phase") == "final_answer":
+                        final_text = it["text"].strip()
+                    fallback_text = it["text"].strip()
+            reply_text = final_text or fallback_text
+            if not reply_text:
+                continue
+            encoded = reply_text.encode("utf-8")
+            if len(encoded) > bridge.LIMIT:
+                reply_text = encoded[:bridge.LIMIT].decode("utf-8", "ignore")
+            try:
+                bridge.validate_message(reply_text)
+                with bridge.database("callback") as conn:
+                    desktop_mailbox.setup(conn)
+                    updated = conn.execute(
+                        "UPDATE desktop_mailbox SET reply=? WHERE id=? AND reply IS NULL AND expires>?",
+                        (reply_text, rid, time.time()),
+                    ).rowcount
+                    conn.execute("DELETE FROM cloud_turn_leases WHERE id=?", (rid,))
+                    if updated:
+                        woke = True
+            except Exception:
+                continue
+    if woke and hasattr(bridge, "wake_worker"):
+        bridge.wake_worker()
+
+
 async def connected(config):
     from websockets.asyncio.client import connect
 
@@ -355,8 +432,9 @@ async def connected(config):
                             done = True
                         if done:
                             path.unlink(missing_ok=True)
+                await collect_cloud_replies(client)
                 try:
-                    await asyncio.wait_for(client.changed.wait(), 1)
+                    await asyncio.wait_for(client.changed.wait(), 1.5)
                 except asyncio.TimeoutError:
                     pass
         finally:
