@@ -727,6 +727,58 @@ class BridgeSmokeTest(unittest.TestCase):
                 secure_bridge.wake_worker()
                 self.assertFalse((state_dir / "requests" / ".wake").exists())
 
+    def test_bridge_admin_four_platform_session_crud(self):
+        import agent_mesh_mcp
+        import bridge_admin
+
+        key = secrets.token_hex(32)
+        worker = {
+            "https_origin": "https://bridge.example.com",
+            "clients": {
+                "codex": {"key": key, "allow": [], "manage_destinations": True},
+                "workspace_agent": {"key": key, "allow": [], "manage_destinations": True},
+            },
+            "targets": {},
+        }
+        client = {"id": "codex", "key": key, "allow": []}
+
+        # Add Claude, Codex, Gemini, and Orca sessions
+        samples = [
+            ("my-claude", "claude", "session_TestClaudeCRUD123456", "Claude Peer"),
+            ("my-claude-app", "claude-app", "11111111-2222-3333-4444-555555555551", "Claude Local"),
+            ("my-codex", "codex-local", "11111111-2222-3333-4444-555555555552", "Codex Local"),
+            ("my-gemini", "gemini-app", "11111111-2222-3333-4444-555555555553", "Gemini Local"),
+            ("my-orca", "orca-chat", "abcde12345", "Orca Chat"),
+        ]
+        for alias, tr, sid, name in samples:
+            res = bridge_admin.changes(worker, client, {
+                "action": "add_session", "alias": alias, "transport": tr, "id": sid, "display_name": name,
+            })
+            self.assertEqual(res["alias"], alias)
+            self.assertIn(alias, worker["targets"])
+            self.assertIn(alias, worker["clients"]["codex"]["allow"])
+            self.assertIn(alias, worker["clients"]["workspace_agent"]["allow"])
+
+        # Rename & Disable (adds to roster_exclusions to prevent auto-resurrection) & Enable
+        renamed = bridge_admin.changes(worker, client, {"action": "rename", "alias": "my-gemini", "display_name": "Gemini Lead"})
+        self.assertEqual(renamed["display_name"], "Gemini Lead")
+        self.assertEqual(worker["targets"]["my-gemini"]["display_name"], "Gemini Lead")
+
+        removed = bridge_admin.changes(worker, client, {"action": "disable", "alias": "my-orca"})
+        self.assertFalse(removed["registered"])
+        self.assertNotIn("my-orca", worker["targets"])
+        self.assertIn("my-orca", worker["roster_exclusions"])
+        self.assertNotIn("my-orca", worker["clients"]["codex"]["allow"])
+
+        bridge_admin.changes(worker, client, {"action": "enable", "alias": "my-orca"})
+        self.assertNotIn("my-orca", worker["roster_exclusions"])
+
+        # agent_mesh_mcp exposes bridge_manage and bridge_manage_result
+        tools = agent_mesh_mcp.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}, client)["result"]["tools"]
+        tool_names = {t["name"] for t in tools}
+        self.assertIn("bridge_manage", tool_names)
+        self.assertIn("bridge_manage_result", tool_names)
+
 
 if __name__ == "__main__":
     unittest.main()

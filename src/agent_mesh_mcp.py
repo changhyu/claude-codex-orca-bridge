@@ -8,6 +8,7 @@ import subprocess
 import sys
 
 from agent_mesh import LOCAL_CLIENT, PROJECT, directory
+from bridge_admin import ADMIN_TOOL, RESULT_TOOL
 from bridge_settings import TRUSTED_MACOS_APPS
 from secure_bridge import BASE, ensure_state, refresh_agents, secret_file
 from secure_mcp import SEND, STATUS, WAIT, RECEIVE_FILES, respond
@@ -27,7 +28,7 @@ LIST = {
 def handle(request, client):
     response = {"jsonrpc": "2.0", "id": request.get("id")}
     if request.get("method") == "tools/list":
-        return {**response, "result": {"tools": [LIST, SEND, STATUS, WAIT, RECEIVE_FILES]}}
+        return {**response, "result": {"tools": [LIST, SEND, STATUS, WAIT, RECEIVE_FILES, ADMIN_TOOL, RESULT_TOOL]}}
     if request.get("method") != "tools/call":
         return respond(request, client)
     name = request.get("params", {}).get("name")
@@ -53,7 +54,7 @@ def handle(request, client):
                 except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
                     pass
         return respond(request, client)
-    if name in {STATUS["name"], WAIT["name"], RECEIVE_FILES["name"]}:
+    if name in {STATUS["name"], WAIT["name"], RECEIVE_FILES["name"], ADMIN_TOOL["name"], RESULT_TOOL["name"]}:
         return respond(request, client)
     return {**response, "error": {"code": -32602, "message": "Unsupported messaging tool."}}
 

@@ -218,6 +218,13 @@ ingress:
 ./scripts/bridge-ctl sync
 ./scripts/bridge-ctl status
 ./scripts/bridge-ctl off
+
+# 4대 플랫폼(Claude · Codex · Gemini · Orca) 세션 조회·추가·이름변경·제거·Orca 채팅 생성
+./scripts/bridge-ctl list [filter]
+./scripts/bridge-ctl add <alias> <claude|claude-app|gemini-app|codex-local|codex-cloud|orca-chat> <id> [display_name] [cwd]
+./scripts/bridge-ctl rename <alias> <new_name>
+./scripts/bridge-ctl remove <alias>
+./scripts/bridge-ctl launch-orca <antigravity|claude|codex> [worktree] [prompt]
 ```
 
 Codex CLI 로컬 stdio MCP 등록 예시:

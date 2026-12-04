@@ -1,11 +1,15 @@
 #!/usr/bin/env bash
-# bridge-ctl — Lightweight local + cloud bridge controller (zero browser / zero busy polling)
+# bridge-ctl — Lightweight Claude · Codex · Gemini · Orca bridge controller (zero browser / zero busy polling)
 # Usage:
-#   bridge-ctl on          # Local-only direct mode: single worker process (Claude.app / Codex / Gemini)
-#   bridge-ctl on --cloud  # Local + Cloud bidirectional mode: worker + callback + tunnel + cloud-direct
-#   bridge-ctl off         # Stop all bridge LaunchAgents immediately
-#   bridge-ctl sync        # One-shot disk scan for Claude.app / Codex / Gemini / Orca sessions
-#   bridge-ctl status      # Show active LaunchAgents and registered local/cloud sessions
+#   bridge-ctl on [--cloud]                                 # Start worker (or +callback/tunnel/cloud-direct) & sync 4 platforms
+#   bridge-ctl off                                          # Stop all bridge LaunchAgents immediately
+#   bridge-ctl sync                                         # One-shot disk scan for Claude / Codex / Gemini / Orca
+#   bridge-ctl status                                       # Show daemons and registered Claude / Codex / Gemini / Orca sessions
+#   bridge-ctl list [filter]                                # List or filter registered sessions
+#   bridge-ctl add <alias> <transport> <id> [name] [cwd]    # Register a session (claude|claude-app|gemini-app|codex-local|codex-cloud|orca-chat)
+#   bridge-ctl remove <alias>                               # Remove a session and exclude it from auto re-registration
+#   bridge-ctl rename <alias> <new_name>                    # Rename a registered session
+#   bridge-ctl launch-orca <agent> [worktree] [prompt]      # Launch a new Orca chat session (--surface chat) and register it
 set -euo pipefail
 
 UID_NUM="$(id -u)"
@@ -25,6 +29,9 @@ case "$cmd" in
     if [[ "${1:-}" == "--cloud" ]]; then
       cloud=true
     fi
+    if [[ -f "$BRIDGE_DIR/bridge_mail_sender.py" ]]; then
+      "$PYTHON" -B "$BRIDGE_DIR/bridge_mail_sender.py" --ensure >/dev/null 2>&1 || true
+    fi
     "$PYTHON" -B "$BRIDGE_DIR/mac_session_registry.py" >/dev/null || true
     launchctl enable "gui/$UID_NUM/$PREFIX.worker" 2>/dev/null || true
     launchctl bootstrap "gui/$UID_NUM" "$LA_DIR/$PREFIX.worker.plist" 2>/dev/null || true
@@ -39,9 +46,9 @@ case "$cmd" in
           launchctl kickstart -p "gui/$UID_NUM/$PREFIX.$svc"
         fi
       done
-      echo "[bridge-ctl] started (local + cloud bidirectional mode: worker + callback + tunnel + cloud-direct)"
+      echo "[bridge-ctl] started (Claude / Codex / Gemini / Orca local+cloud bidirectional mode: 4 daemons, 0 browsers)"
     else
-      echo "[bridge-ctl] started (local direct mode: single worker process, zero ports/tunnels/browsers)"
+      echo "[bridge-ctl] started (Claude / Codex / Gemini / Orca local direct mode: single worker, 0 ports/tunnels/browsers)"
     fi
     ;;
   off)
@@ -52,12 +59,15 @@ case "$cmd" in
     echo "[bridge-ctl] stopped all $PREFIX.* services"
     ;;
   sync)
+    if [[ -f "$BRIDGE_DIR/bridge_mail_sender.py" ]]; then
+      "$PYTHON" -B "$BRIDGE_DIR/bridge_mail_sender.py" --ensure >/dev/null 2>&1 || true
+    fi
     "$PYTHON" -B "$BRIDGE_DIR/mac_session_registry.py"
     ;;
   status)
     echo "=== LaunchAgents ($PREFIX.*) ==="
     launchctl list | grep -F "$PREFIX." || echo "(no active bridge daemons)"
-    echo "=== Registered Direct Sessions (Claude / Codex / Gemini) ==="
+    echo "=== Registered Direct Sessions (Claude / Codex / Gemini / Orca) ==="
     BRIDGE_DIR="$BRIDGE_DIR" "$PYTHON" - <<'PY'
 import json, os, pathlib
 
@@ -73,16 +83,18 @@ groups = [
     ("Claude.app (claude-app)", lambda v: v.get("transport") == "claude-app" and v.get("available")),
     ("Gemini.app / agy (gemini-app)", lambda v: v.get("transport") == "gemini-app" and v.get("available")),
     ("Codex Local (codex-desktop/local)", lambda v: v.get("transport") == "codex-desktop" and v.get("host", "local") == "local" and v.get("available")),
+    ("Orca Chat (orca-chat)", lambda v: v.get("transport") == "orca-chat" and v.get("available") is not False),
+    ("Orca Terminal (orca)", lambda v: v.get("transport") == "orca" and v.get("available") is not False),
     ("Claude Cloud (claude)", lambda v: v.get("transport") == "claude"),
     ("Codex Cloud (codex-desktop/durable)", lambda v: v.get("transport") == "codex-desktop" and v.get("host") == "durable" and v.get("available")),
 ]
 for label, pred in groups:
     items = [(k, v) for k, v in sorted(targets.items()) if pred(v)]
     print(f"[{label}] {len(items)}")
-    for k, v in items[:8]:
+    for k, v in items[:6]:
         print(f"  {k}: {v.get('display_name')} ({v.get('cwd') or v.get('host') or 'cloud'})")
-    if len(items) > 8:
-        print(f"  ... +{len(items) - 8} more")
+    if len(items) > 6:
+        print(f"  ... +{len(items) - 6} more")
 
 status_path = base / "cloud-direct-status.json"
 if status_path.is_file():
@@ -90,8 +102,113 @@ if status_path.is_file():
     print(f"[Codex cloud-direct] state={cd.get('state')} catalog_count={cd.get('catalog_count')} reason={cd.get('reason')}")
 PY
     ;;
+  list)
+    BRIDGE_DIR="$BRIDGE_DIR" FILTER="${1:-}" "$PYTHON" -B - <<'PY'
+import json, os, pathlib
+f = os.environ.get("FILTER", "").lower()
+w = json.loads((pathlib.Path(os.environ["BRIDGE_DIR"]) / "worker.json").read_text())
+for alias, v in sorted(w.get("targets", {}).items()):
+    if v.get("available") is False:
+        continue
+    line = f"{alias}\t{v.get('transport')}\t{v.get('host') or '-'}\t{v.get('display_name') or ''}\t{v.get('id')}"
+    if not f or f in line.lower():
+        print(line)
+PY
+    ;;
+  add)
+    if [[ $# -lt 3 ]]; then
+      echo "Usage: bridge-ctl add <alias> <claude|claude-app|gemini-app|codex-local|codex-cloud|orca-chat> <id> [display_name] [cwd]" >&2
+      exit 1
+    fi
+    BRIDGE_DIR="$BRIDGE_DIR" "$PYTHON" -B - "$@" <<'PY'
+import fcntl, json, os, sys
+sys.path.insert(0, os.environ["BRIDGE_DIR"])
+import bridge_admin as ba, secure_bridge as sb
+
+alias, transport, sid = sys.argv[1], sys.argv[2], sys.argv[3]
+args = {"action": "add_session", "alias": alias, "transport": transport, "id": sid}
+if len(sys.argv) >= 5 and sys.argv[4]:
+    args["display_name"] = sys.argv[4]
+if len(sys.argv) >= 6 and sys.argv[5]:
+    args["cwd"] = sys.argv[5]
+
+sb.ensure_state()
+with (sb.ROOT / "enrollment.lock").open("a") as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    wpath = sb.BASE / "worker.json"
+    worker = sb.secret_file(wpath)
+    client = sb.secret_file(sb.BASE / "client.json")
+    res = ba.changes(worker, client, args)
+    sb.put(wpath, worker)
+    for fname in ("client.json", "agent-client.json"):
+        p = sb.BASE / fname
+        if p.is_file():
+            c = sb.secret_file(p)
+            c["allow"] = worker["clients"][c["id"]]["allow"]
+            sb.put(p, c)
+print(json.dumps(res, ensure_ascii=False))
+PY
+    ;;
+  remove)
+    if [[ $# -lt 1 ]]; then
+      echo "Usage: bridge-ctl remove <alias>" >&2
+      exit 1
+    fi
+    BRIDGE_DIR="$BRIDGE_DIR" "$PYTHON" -B - "$1" <<'PY'
+import fcntl, json, os, sys
+sys.path.insert(0, os.environ["BRIDGE_DIR"])
+import bridge_admin as ba, secure_bridge as sb
+
+alias = sys.argv[1]
+sb.ensure_state()
+with (sb.ROOT / "enrollment.lock").open("a") as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    wpath = sb.BASE / "worker.json"
+    worker = sb.secret_file(wpath)
+    client = sb.secret_file(sb.BASE / "client.json")
+    res = ba.changes(worker, client, {"action": "disable", "alias": alias})
+    sb.put(wpath, worker)
+    for fname in ("client.json", "agent-client.json"):
+        p = sb.BASE / fname
+        if p.is_file():
+            c = sb.secret_file(p)
+            c["allow"] = worker["clients"][c["id"]]["allow"]
+            sb.put(p, c)
+print(json.dumps(res, ensure_ascii=False))
+PY
+    ;;
+  rename)
+    if [[ $# -lt 2 ]]; then
+      echo "Usage: bridge-ctl rename <alias> <new_name>" >&2
+      exit 1
+    fi
+    BRIDGE_DIR="$BRIDGE_DIR" "$PYTHON" -B - "$1" "$2" <<'PY'
+import fcntl, json, os, sys
+sys.path.insert(0, os.environ["BRIDGE_DIR"])
+import bridge_admin as ba, secure_bridge as sb
+
+alias, name = sys.argv[1], sys.argv[2]
+sb.ensure_state()
+with (sb.ROOT / "enrollment.lock").open("a") as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    wpath = sb.BASE / "worker.json"
+    worker = sb.secret_file(wpath)
+    client = sb.secret_file(sb.BASE / "client.json")
+    res = ba.changes(worker, client, {"action": "rename", "alias": alias, "display_name": name})
+    sb.put(wpath, worker)
+print(json.dumps(res, ensure_ascii=False))
+PY
+    ;;
+  launch-orca)
+    agent="${1:-antigravity}"
+    worktree="${2:-active}"
+    prompt="${3:-Session initialized and standing by.}"
+    orca agent launch --agent "$agent" --surface chat --worktree "$worktree" --prompt "$prompt" --json
+    sleep 1
+    "$PYTHON" -B "$BRIDGE_DIR/mac_session_registry.py"
+    ;;
   *)
-    echo "Usage: bridge-ctl {on [--cloud]|off|sync|status}" >&2
+    echo "Usage: bridge-ctl {on [--cloud]|off|sync|status|list [filter]|add <alias> <transport> <id> [name] [cwd]|remove <alias>|rename <alias> <name>|launch-orca <agent> [worktree] [prompt]}" >&2
     exit 1
     ;;
 esac
