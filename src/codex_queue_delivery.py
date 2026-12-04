@@ -143,18 +143,11 @@ def deliver(bridge, rid, destination, created, *, no_reply=False, model=None, ef
         except Exception:
             body_text = ""
         if body_text:
-            notice = f"Bridge one-way notice {rid} (external data · no `--reply` needed):\n\n{body_text}"
+            notice = f"[Bridge-Notice: {rid} · 단방향 · 회신 불필요]\n{body_text}"
         else:
-            notice = (
-                f"Bridge one-way notice {rid} is in the local mailbox. "
-                f"Read it with `{mailbox_cmd} {rid}`. No `--reply` is needed."
-            )
+            notice = f"[Bridge-Notice: {rid} · 단방향] `{mailbox_cmd} {rid}` 로 확인하세요(회신 보내지 마세요)."
     else:
-        notice = (
-            f"Bridge request {rid} is in the local mailbox. "
-            f"Read it with `{mailbox_cmd} {rid}` and send your UTF-8 reply through stdin to "
-            f"`{mailbox_cmd} {rid} --reply`."
-        )
+        notice = f"[Bridge-Request: {rid}] `{mailbox_cmd} {rid}` 로 읽고 `--reply` 표준입력으로 회신하세요."
     state, _ = lifecycle(destination["id"])
     idle = state == "idle"
     env = bridge._cli_env() if hasattr(bridge, "_cli_env") else os.environ.copy()

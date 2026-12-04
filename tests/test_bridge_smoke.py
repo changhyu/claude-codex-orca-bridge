@@ -1081,8 +1081,18 @@ class BridgeSmokeTest(unittest.TestCase):
             inline_body="Urgent scope correction: task 1 cancelled.",
         )
         self.assertIn("Urgent scope correction: task 1 cancelled.", inline)
-        self.assertIn("별도 GET/POST 회신 불필요", inline)
+        self.assertIn("회신 불필요", inline)
         self.assertNotIn("inbox.py", inline)
+        self.assertNotIn("Bearer", inline)
+        req_inline = codex_desktop_delivery.mailbox_notice(
+            rid,
+            "durable",
+            cloud_ticket=ticket,
+            inline_body="Check status.",
+        )
+        self.assertEqual(req_inline, f"[Bridge-Request: {rid}]\nCheck status.")
+        self.assertNotIn("Bearer", req_inline)
+        self.assertNotIn("[회신 방법]", req_inline)
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
