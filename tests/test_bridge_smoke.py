@@ -987,6 +987,72 @@ class BridgeSmokeTest(unittest.TestCase):
                 self.assertEqual(mb_row, (None,))
                 self.assertIsNone(lease_row)
 
+    def test_codex_cloud_to_claude_cloud_dispatch_and_auto_return(self):
+        import cloud_inbox
+        import desktop_mailbox
+        import orca_reply_return
+        import secure_bridge
+
+        parent_rid = "a" * 32
+        codex_tid = "77777777-8888-9999-aaaa-bbbbbbbbbbbb"
+        claude_sid = "session_CloudClaudePeer987654321"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state_dir = root / "state"
+            state_dir.mkdir(mode=0o700)
+            key = secrets.token_hex(32)
+            codex_dest = {"transport": "codex-desktop", "host": "durable", "id": codex_tid, "cloud_live": True, "available": True}
+            claude_dest = {"transport": "claude", "id": claude_sid, "available": True}
+            worker_cfg = {
+                "https_origin": "https://bridge.example.com",
+                "cloud_direct": {"enabled": True},
+                "clients": {"codex": {"key": key, "allow": ["codex-cloud-a", "claude-cloud-b"], "label": "Bridge"}},
+                "targets": {"codex-cloud-a": codex_dest, "claude-cloud-b": claude_dest},
+            }
+            wfile = root / "worker.json"
+            wfile.write_text(json.dumps(worker_cfg), encoding="utf-8")
+            os.chmod(wfile, 0o600)
+
+            with patch.object(secure_bridge, "BASE", root), patch.object(secure_bridge, "ROOT", state_dir):
+                secure_bridge.ensure_state()
+                parent_data = {
+                    "request_id": parent_rid,
+                    "client": "codex",
+                    "target": "codex-cloud-a",
+                    "created": 1700000000.0,
+                    "message": "seed turn",
+                    "destination": secure_bridge.destination_identity(codex_dest),
+                }
+                secure_bridge.put(
+                    secure_bridge.location("requests", parent_rid),
+                    {"data": parent_data, "signature": secure_bridge.mac(key, parent_data)},
+                )
+                expires = 4102444800.0
+                self.assertTrue(desktop_mailbox.prepare(secure_bridge, parent_rid, codex_tid, expires))
+                ticket = cloud_inbox.issue_turn_lease(secure_bridge, parent_rid, codex_tid, expires, can_reply=True)
+
+                disp = cloud_inbox.dispatch_from_turn(
+                    secure_bridge,
+                    f"/v1/inbox/{parent_rid}/dispatch",
+                    f"Bearer {ticket}",
+                    json.dumps({"target": "claude-cloud-b", "message": "hello claude"}).encode("utf-8"),
+                )
+                child_rid = disp["request_id"]
+                self.assertEqual(disp["reply_to"], "codex-cloud-a")
+                self.assertTrue(disp["automatic_return"])
+
+                child_env = secure_bridge.verify(secure_bridge.load(secure_bridge.location("requests", child_rid)), key)
+                self.assertTrue(orca_reply_return.track(secure_bridge, child_env, worker_cfg["clients"]["codex"], worker_cfg["targets"]))
+                secure_bridge.publish(child_rid, "codex", "claude-cloud-b", "replied", key, reply="CODEX-TO-CLAUDE-PONG")
+                orca_reply_return.notify(secure_bridge, worker_cfg)
+
+                ret_rid = orca_reply_return.callback_id(child_rid)
+                ret_env = secure_bridge.verify(secure_bridge.load(secure_bridge.location("requests", ret_rid)), key)
+                self.assertEqual(ret_env["target"], "codex-cloud-a")
+                self.assertTrue(ret_env["no_reply"])
+                self.assertIn("CODEX-TO-CLAUDE-PONG", ret_env["message"])
+                self.assertTrue(orca_reply_return.valid_completion(ret_env, codex_dest))
+
 
 if __name__ == "__main__":
     unittest.main()

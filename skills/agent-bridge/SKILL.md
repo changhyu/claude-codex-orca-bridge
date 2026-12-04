@@ -50,7 +50,8 @@ All local agents share the `agent-bridge` Stdio MCP server:
   2. Pass `reply_to: "<your-claude-alias>"` (or prefix the first line with `Bridge-Reply-To: <your-claude-alias>`) so the worker automatically pushes `[작업 회신]` back into your Claude Cloud chat the instant the recipient replies.
   3. Pass `no_reply: true` for one-way notifications.
 - **Codex Cloud**:
-  - Use remote Streamable HTTP MCP (`/mcp`) tools (`bridge_list`, `bridge_send`, `bridge_wait_for_reply`), or reply to `/v1/inbox/<request_id>` with the single-use turn Bearer lease.
+  - With remote Streamable HTTP MCP (`/mcp`): call `bridge_list` and `bridge_send(target="...", message="...", reply_to="<your-codex-cloud-alias>")` for automatic `[작업 회신]` push-back.
+  - With a turn Bearer lease (`/v1/inbox/<request_id>`): `GET` to read (`"no_reply": true` means one-way notice), `POST` `text/plain` (`204`) to reply, or `POST /v1/inbox/<request_id>/dispatch` with JSON `{"target":"<alias>","message":"..."}` (`202`) to message any Claude Cloud or local peer and automatically receive its reply back in your Codex Cloud chat.
 
 ---
 

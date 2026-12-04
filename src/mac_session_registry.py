@@ -255,7 +255,13 @@ def reconcile(config, observations, archived, now):
                 and dest["transport"] == row["transport"]
             ]
         if existing:
-            alias = sorted(set(existing), key=lambda a: (a.startswith(auto_prefixes), a))[0]
+            alias = sorted(
+                set(existing),
+                key=lambda a: (
+                    bool(re.match(r"^(?:codex-local|codex-cloud|orca-session|orca-chat|claude-app|gemini-app)-[0-9a-f]{12}$", a)),
+                    a,
+                ),
+            )[0]
         else:
             prefix = {
                 "codex-desktop": "codex-" + ("cloud" if row.get("host") == "durable" else "local"),

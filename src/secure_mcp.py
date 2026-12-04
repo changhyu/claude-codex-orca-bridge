@@ -138,7 +138,7 @@ def call(name, args, client):
         data = {"request_id": rid, "client": client["id"], "target": alias, "message": message,
                 "created": time.time(), "destination": bridge_api.destination_identity(destination),
                 **({"no_reply": True} if no_reply else {}),
-                **({"expect_reply": True} if expect_reply and not no_reply else {}),
+                **({"expect_reply": True} if (expect_reply or "reply_to" in args) and not no_reply else {}),
                 **({"allow_forward": True} if allow_forward and not no_reply else {})}
         if signed_cloud_return:
             data["signed_vice_return"] = True
@@ -158,8 +158,6 @@ def call(name, args, client):
             )
             validate_message(data["message"])
         if "reply_to" in args:
-            if client["id"] != LOCAL_CLIENT:
-                raise ValueError("Orca callbacks require the local workspace client.")
             data["reply_to"] = select_caller(bridge_api, client, args["reply_to"])
             if data["reply_to"]["alias"] == alias:
                 raise ValueError("Reply terminal must differ from the receiving agent.")

@@ -17,6 +17,7 @@ import desktop_mailbox
 
 CLOCK_WINDOW = 90
 PATH = re.compile(r"/v1/inbox/([a-f0-9]{32})")
+DISPATCH_PATH = re.compile(r"/v1/inbox/([a-f0-9]{32})/dispatch")
 PROOF = re.compile(r"Bridge-Ed25519 (\d{1,12})\.([a-f0-9]{32})\.([A-Za-z0-9+/]{86}==)")
 RETURN_HEADER = "Bridge-Cloud-Return: "
 RETURN_STATES = {"replied", "reply_failed", "reply_expired", "send_rejected", "target_denied"}
@@ -262,3 +263,90 @@ def access(bridge, method, path, authorization, body):
         conn.execute("UPDATE desktop_mailbox SET reply=? WHERE id=?", (reply, rid))
     if hasattr(bridge, "wake_worker"):
         bridge.wake_worker()
+
+
+def dispatch_from_turn(bridge, path, authorization, body):
+    from bridge_message import normalize_message
+    from codex_outbound import eligible
+    import json
+
+    match = DISPATCH_PATH.fullmatch(path)
+    if not match or not authorization.startswith("Bearer "):
+        raise PermissionError("Cloud inbox authorization required.")
+    rid = match[1]
+    token = authorization.removeprefix("Bearer ")
+    if not bridge.TOKEN.fullmatch(token):
+        raise PermissionError("Invalid cloud inbox authorization.")
+    payload = json.loads(body.decode("utf-8"))
+    if not isinstance(payload, dict) or not {"target", "message"} <= set(payload) <= {"target", "message", "no_reply"}:
+        raise ValueError("Expected JSON with target and message.")
+    target_alias = payload["target"]
+    msg_body = normalize_message(payload["message"])
+    no_reply = payload.get("no_reply", False)
+    if not isinstance(target_alias, str) or not bridge.ALIAS.fullmatch(target_alias) or type(no_reply) is not bool:
+        raise ValueError("Invalid dispatch fields.")
+    bridge.validate_message(msg_body)
+
+    with bridge.database("callback") as conn:
+        desktop_mailbox.setup(conn)
+        row = conn.execute(
+            "SELECT thread,token_hash,can_reply FROM cloud_turn_leases WHERE id=? AND expires>?",
+            (rid, time.time()),
+        ).fetchone()
+        if not row or not hmac.compare_digest(row[1], bridge.token_hash(token)) or not row[2]:
+            raise PermissionError("Invalid cloud inbox authorization.")
+        thread = row[0]
+        parent_data, _ = desktop_mailbox.request_data(bridge, rid, thread, conn, "durable")
+
+    config = bridge.secret_file(bridge.BASE / "worker.json")
+    caller_alias = parent_data["target"]
+    caller_dest = config["targets"].get(caller_alias, {})
+    codex_client = config["clients"].get("codex", {})
+    target_dest = config["targets"].get(target_alias)
+    direct = (
+        config.get("cloud_direct", {}).get("enabled")
+        and caller_dest.get("cloud_live") is True
+        and caller_dest.get("available") is not False
+        and caller_dest.get("host") == "durable"
+        and caller_dest.get("transport") == "codex-desktop"
+    )
+    if (
+        not (eligible(caller_dest) or direct)
+        or caller_alias not in codex_client.get("allow", [])
+        or target_alias not in codex_client.get("allow", [])
+        or not target_dest
+        or target_dest.get("available") is False
+        or target_alias == caller_alias
+    ):
+        raise PermissionError("Target alias is unavailable for cloud dispatch.")
+
+    child_rid = hashlib.sha256(f"cloud-inbox-dispatch:{rid}:{target_alias}:{msg_body}".encode()).hexdigest()[:32]
+    req_data = {
+        "request_id": child_rid,
+        "client": "codex",
+        "target": target_alias,
+        "created": time.time(),
+        "message": f"[Bridge from {caller_alias}]\n{msg_body}",
+        "destination": bridge.destination_identity(target_dest),
+    }
+    if no_reply:
+        req_data["no_reply"] = True
+    else:
+        req_data["expect_reply"] = True
+        req_data["reply_to"] = {
+            "alias": caller_alias,
+            "handle": thread,
+            "incarnation": "",
+            "transport": "codex-desktop",
+            "host": "durable",
+        }
+    save_once(bridge, child_rid, req_data, codex_client["key"])
+    if hasattr(bridge, "wake_worker"):
+        bridge.wake_worker()
+    return {
+        "request_id": child_rid,
+        "state": "queued",
+        "target": target_alias,
+        "reply_to": None if no_reply else caller_alias,
+        "automatic_return": not no_reply,
+    }

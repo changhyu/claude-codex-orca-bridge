@@ -545,7 +545,7 @@ def process(path, config, envelope=None):
                 publish(rid, client, target, "target_denied", key)
                 return
             return_only = bool(vice_return or data.get("no_reply") is True or (data.get("completion_of")
-                               and data.get("destination_transport") == orca_reply_return.LOCAL_CODEX))
+                               and data.get("destination_transport") in orca_reply_return.QUEUE_RETURN_TRANSPORTS))
             return dispatch_desktop(rid, client, target, key, data["message"], data["created"], destination,
                                     cloud_ready, return_only,
                                     direct_notification=bool(data.get("delegation_return_of") or data.get("no_reply") is True),
@@ -753,6 +753,8 @@ class Callback(BaseHTTPRequestHandler):
             return
         if bridge_return_files.PATH.fullmatch(self.path):
             return self.handle_return_file_upload()
+        if cloud_inbox.DISPATCH_PATH.fullmatch(self.path):
+            return self.handle_cloud_inbox_dispatch()
         if cloud_inbox.PATH.fullmatch(self.path):
             return self.handle_cloud_inbox()
         import codex_connector
@@ -948,6 +950,39 @@ class Callback(BaseHTTPRequestHandler):
         self.end_headers()
         if payload:
             self.wfile.write(payload)
+
+    def handle_cloud_inbox_dispatch(self):
+        headers = self.headers.get_all("Authorization", [])
+        if len(headers) != 1:
+            self.send_error(403)
+            return
+        try:
+            if (self.headers.get("Transfer-Encoding") or self.headers.get_content_type() != "application/json"
+                    or len(self.headers.get_all("Content-Length", [])) != 1):
+                raise ValueError("Invalid dispatch framing.")
+            count = int(self.headers["Content-Length"])
+            if not 0 < count <= LIMIT:
+                raise ValueError("Invalid dispatch size.")
+            body = self.rfile.read(count)
+            if len(body) != count:
+                raise ValueError("Truncated dispatch body.")
+            result = cloud_inbox.dispatch_from_turn(bridge_api, self.path, headers[0], body)
+        except PermissionError:
+            self.send_error(403)
+            return
+        except (ValueError, TypeError, KeyError):
+            self.send_error(400)
+            return
+        except (OSError, sqlite3.Error):
+            self.send_error(503)
+            return
+        payload = json.dumps(result, ensure_ascii=False).encode()
+        self.send_response(202)
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
 
     do_PUT = do_GET
     do_DELETE = do_GET
