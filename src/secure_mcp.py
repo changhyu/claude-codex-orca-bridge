@@ -14,7 +14,7 @@ import bridge_return_files
 from agent_mesh import LOCAL_CLIENT
 import codex_delegation
 from orca_reply_return import select_caller, status as callback_status
-from bridge_message import normalize_message
+from bridge_message import normalize_message, reject_credential_leak
 from bridge_admin import ADMIN_TOOL, RESULT_TOOL, queue as queue_management, result as management_result
 from mcp_server import respond as rpc, result_tool
 from model_prefs import parse_model_effort
@@ -40,6 +40,7 @@ SEND = {
                        "allow_forward": {"type": "boolean", "description": "Include a one-hop delegation proof line in the fallback reply envelope."},
                        "model": {"type": "string", "description": "Optional model override for this turn (or 'model:effort'). Omit to use session/global default."},
                        "effort": {"type": "string", "description": "Optional reasoning effort override for this turn (minimal|low|medium|high|xhigh|max). Default is 'medium'; set only when requested by the user."},
+                       "in_reply_to": {"type": "string", "pattern": "^[0-9a-f]{32}$", "description": "Optional 32-hex Bridge-Request ID being answered; closes its server-side reply lease."},
                        "reply_to": {"type": "string"}, "forward_to": {"type": "string"}},
         "required": ["target", "message"], "additionalProperties": False,
     },
@@ -105,12 +106,13 @@ def call(name, args, client):
                 or type(args.get("include_content", False)) is not bool):
             raise ValueError("Invalid result file arguments.")
         return bridge_return_files.receive(bridge_api, args["request_id"], client, args.get("include_content", False))
-    if name == SEND["name"] and {"target", "message"} <= args.keys() <= {"target", "message", "reply_to", "forward_to", "attachments", "receive_files", "no_reply", "expect_reply", "allow_forward", "model", "effort"}:
+    if name == SEND["name"] and {"target", "message"} <= args.keys() <= {"target", "message", "reply_to", "in_reply_to", "forward_to", "attachments", "receive_files", "no_reply", "expect_reply", "allow_forward", "model", "effort"}:
         alias, message = args["target"], args["message"]
         req_model, req_effort = parse_model_effort(args.get("model"), args.get("effort"))
         if not isinstance(alias, str) or not ALIAS.fullmatch(alias):
             raise ValueError("Target alias is not configured for this client.")
         message = normalize_message(message)
+        reject_credential_leak(message)
         validate_message(message)
         config = secret_file(bridge_api.BASE / "worker.json")
         from mac_session_registry import resolve_target_alias
@@ -192,7 +194,21 @@ def call(name, args, client):
             if staged_return:
                 bridge_return_files.discard(bridge_api, rid)
             raise
-        return {"request_id": rid, "state": "pending_mac", "target": alias}
+        closed_lease = None
+        if args.get("in_reply_to"):
+            closed_lease = claude_peer.close_matching_reply_lease(
+                bridge_api,
+                config,
+                target_alias=alias,
+                reply_body=message,
+                in_reply_to=args["in_reply_to"],
+            )
+        return {
+            "request_id": rid,
+            "state": "pending_mac",
+            "target": alias,
+            **({"closed_reply_lease": closed_lease} if closed_lease else {}),
+        }
     if name in {STATUS["name"], WAIT["name"]}:
         allowed = {"request_id", "timeout_seconds"} if name == WAIT["name"] else {"request_id"}
         if "request_id" not in args or not set(args) <= allowed:

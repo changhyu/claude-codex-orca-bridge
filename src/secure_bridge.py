@@ -175,6 +175,8 @@ def wake_worker():
 
 
 def receive(rid, token, transport, message):
+    from bridge_message import reject_credential_leak
+    reject_credential_leak(message)
     validate_message(message)
     if not REQUEST_ID.fullmatch(rid) or not TOKEN.fullmatch(token):
         return False
@@ -334,11 +336,7 @@ def forward(rid, target, label, message, token, config, *, completion=False, for
     if completion:
         prompt = message
     elif remote:
-        prompt = (
-            f"[Bridge-Reply] POST text/plain {origin(config['https_origin'])}/v1/orca-replies/{rid}"
-            f" | Bearer {token} (204, no-redirect, secret)\n---\n"
-            + message
-        )
+        prompt = f"[Bridge-Request: {rid}]\n---\n{message}"
     else:
         helper = shlex.quote(str(Path(__file__).resolve()))
         prompt = (

@@ -9,6 +9,18 @@ from bridge_settings import CALLBACK_ORIGIN
 
 CONNECTOR_FORWARD = re.compile(r"\ABridge-Forward: ([0-9a-f]{32}) ([0-9a-f]{64})\r?\n")
 BODY_SEPARATOR = "\n\nRequested message:\n"
+REQUEST_TAG = re.compile(
+    r"\A\[Bridge-Request:\s*(?P<id>[0-9a-f]{32})(?:[^\n\]]*)\]\r?\n"
+    r"(?:\[Delegate\] Bridge-Forward: (?P=id) [0-9a-f]{64}\r?\n)?"
+    r"(?:---\r?\n)?"
+)
+CREDENTIAL_LEAK_RE = re.compile(
+    r"(?:\[Bridge-Reply\][^\n]*\bBearer\s+\S+"
+    r"|https?://[^\s/]+/v1/(?:orca-)?replies/[0-9a-f]{32}\b[^\n]*\bBearer\s+\S+"
+    r"|\bAuthorization\s*:\s*Bearer\s+[A-Za-z0-9._~+/=-]{20,}"
+    r"|\bBearer\s+[0-9a-fA-F]{48,}\b)",
+    re.IGNORECASE,
+)
 SLIM = re.compile(
     r"\A\[Bridge-Reply\] POST text/plain https://[^\s/]+/v1/(?:orca-)?replies/(?P<id>[0-9a-f]{32})"
     r" \| Bearer [0-9a-f]{64} \(204, no-redirect, secret\)\r?\n"
@@ -33,12 +45,30 @@ COMPLETION = re.compile(
 )
 
 
+def reject_credential_leak(message):
+    """Reject outbound or reply bodies containing raw Bearer or Bridge-Reply tokens."""
+    if not isinstance(message, str):
+        raise ValueError("Expected a message string.")
+    if CREDENTIAL_LEAK_RE.search(message):
+        raise ValueError("Message body contains an exposed Bearer or reply token; sending rejected.")
+
+
+def redact_credentials(message):
+    if not isinstance(message, str):
+        return ""
+    return CREDENTIAL_LEAK_RE.sub("[REDACTED-BRIDGE-TOKEN]", message)
+
+
 def normalize_message(message):
     """Remove recognized, leading bridge envelopes. Keep genuine body bytes."""
     if not isinstance(message, str):
         raise ValueError("Expected a message string.")
     while True:
         leading = message.lstrip(" \t\r\n")
+        req_tag = REQUEST_TAG.match(leading)
+        if req_tag:
+            message = leading[req_tag.end():]
+            continue
         slim = SLIM.match(leading)
         if slim:
             message = leading[slim.end():]
@@ -66,7 +96,8 @@ def reply_excerpt(reply, limit=12000):
             return "[Incomplete bridge envelope omitted.]"
         completion = COMPLETION.match(body)
         if not completion:
-            return body if limit is None else body.encode()[:limit].decode(errors="ignore")
+            clean = redact_credentials(body)
+            return clean if limit is None else clean.encode()[:limit].decode(errors="ignore")
         reply = body[completion.end():]
     return ""
 
@@ -77,16 +108,15 @@ def connector_forward_proof(request_id, token_hash):
 
 
 def claude_prompt(base, request_id, token, message, *, via_reply=False, allow_forward=False):
-    """Compact v2 fallback envelope used only when an HTTP reply lease is requested."""
-    effective_base = (base or CALLBACK_ORIGIN).rstrip("/")
+    """Token-free v3 request envelope; reply credentials stay server-side only."""
+    _ = base
     forwarding = ""
-    if allow_forward and not via_reply:
+    if allow_forward and not via_reply and token:
         token_hash = hashlib.sha256(token.encode()).hexdigest()
         proof = connector_forward_proof(request_id, token_hash)
         forwarding = f"[Delegate] Bridge-Forward: {request_id} {proof}\n"
     return (
-        f"[Bridge-Reply] POST text/plain {effective_base}/v1/replies/{request_id}"
-        f" | Bearer {token} (204, no-redirect, secret)\n"
+        f"[Bridge-Request: {request_id}]\n"
         + forwarding
         + "---\n"
         + normalize_message(message)

@@ -9,9 +9,10 @@ import sqlite3
 import time
 
 from agent_mesh import RELAY_CLIENT, VICE_ALIAS
-from bridge_message import normalize_message, reply_excerpt
+from bridge_message import normalize_message, reject_credential_leak, reply_excerpt
 from bridge_settings import CLAUDE_PEER_ALIAS, CLAUDE_PEER_ROUTE
 from cloud_roster import CONNECTOR_CLIENT
+import orca_reply_return
 
 
 CLAUDE_ALIAS = CLAUDE_PEER_ALIAS
@@ -21,6 +22,74 @@ ENROLLMENT_MARKER = "BRIDGE_CLAUDE_PEER_ENROLL_V1\n"
 RETURN_STATES = {"replied", "reply_failed", "reply_expired", "send_rejected", "target_denied"}
 RETURN_MARKER = f"Bridge-Reply-To: {CLAUDE_ALIAS}\n"
 RETURN_LINE = re.compile(r"\ABridge-Reply-To:\s*([A-Za-z0-9_-]{1,64})\r?\n")
+ACK_LINE = re.compile(r"\A(?:In-Reply-To:\s*|\[Bridge-Ack:\s*)([0-9a-f]{32})\]?\r?\n", re.IGNORECASE)
+
+
+def close_matching_reply_lease(bridge, config, *, target_alias, reply_body, in_reply_to=None, responder_transport="claude"):
+    """Close an open server-side reply lease when answered/acknowledged through an authenticated bridge tool."""
+    now = time.time()
+    if in_reply_to is not None and (not isinstance(in_reply_to, str) or not bridge.REQUEST_ID.fullmatch(in_reply_to)):
+        raise ValueError("Invalid in_reply_to request_id.")
+    candidates = []
+    with bridge.database("callback") as ccon:
+        if in_reply_to:
+            row = ccon.execute(
+                "SELECT id FROM replies WHERE id=? AND transport=? AND reply IS NULL AND expires>?",
+                (in_reply_to, responder_transport, now),
+            ).fetchone()
+            if row:
+                candidates.append(row[0])
+        else:
+            rows = ccon.execute(
+                "SELECT id FROM replies WHERE transport=? AND reply IS NULL AND expires>? ORDER BY expires DESC",
+                (responder_transport, now),
+            ).fetchall()
+            candidates.extend(r[0] for r in rows)
+    matched = None
+    matched_orig = None
+    matched_key = None
+    for cand_rid in candidates:
+        req_path = bridge.location("requests", cand_rid)
+        if not req_path.is_file():
+            continue
+        try:
+            env = bridge.load(req_path)
+            orig_client = env["data"]["client"]
+            orig_key = config["clients"][orig_client]["key"]
+            orig = bridge.verify(env, orig_key)
+        except Exception:
+            continue
+        if in_reply_to == cand_rid:
+            matched, matched_orig, matched_key = cand_rid, orig, orig_key
+            break
+        rep_to = orig.get("reply_to")
+        expected_caller = rep_to.get("alias") if isinstance(rep_to, dict) else (VICE_ALIAS if orig_client == "codex" else None)
+        if expected_caller == target_alias:
+            matched, matched_orig, matched_key = cand_rid, orig, orig_key
+            break
+    if not matched:
+        return None
+    with bridge.database("callback") as ccon:
+        deleted = ccon.execute("DELETE FROM replies WHERE id=? AND reply IS NULL", (matched,)).rowcount
+    if not deleted:
+        return None
+    if (bridge.ROOT / "orca-return.sqlite3").is_file():
+        with orca_reply_return.database(bridge) as rcon:
+            orca_reply_return.setup(rcon)
+            rcon.execute(
+                "UPDATE callbacks SET state='replied_via_tool' WHERE id=? AND state IN ('waiting','queued','waiting_for_desktop')",
+                (matched,),
+            )
+    bridge.publish(
+        matched,
+        matched_orig["client"],
+        matched_orig["target"],
+        "replied",
+        matched_key,
+        reply=reply_body,
+        receipt="tool_ack",
+    )
+    return matched
 
 
 @contextlib.contextmanager
@@ -70,7 +139,7 @@ def authenticate(bridge, conn, bearer):
 
 
 def send(bridge, bearer, data):
-    if set(data) not in ({"nonce", "message"}, {"nonce", "message", "return_to_sender"}):
+    if not ({"nonce", "message"} <= set(data) <= {"nonce", "message", "return_to_sender", "in_reply_to"}):
         raise ValueError("Invalid message fields.")
     push = data.get("return_to_sender", False)
     if type(push) is not bool:
@@ -82,10 +151,10 @@ def send(bridge, bearer, data):
         push = True
         message = message.removeprefix(RETURN_MARKER)
     return queue_message(bridge, bearer, data["nonce"], message, VICE_ALIAS, roster=False,
-                         return_to_sender=push)
+                         return_to_sender=push, in_reply_to=data.get("in_reply_to"))
 
 
-def queue_message(bridge, bearer, nonce, value, target, *, roster, return_to_sender=False, return_alias=None, no_reply=False, expect_reply=False, model=None, effort=None):
+def queue_message(bridge, bearer, nonce, value, target, *, roster, return_to_sender=False, return_alias=None, in_reply_to=None, no_reply=False, expect_reply=False, model=None, effort=None):
     from model_prefs import parse_model_effort
     req_model, req_effort = parse_model_effort(model, effort)
     if not isinstance(nonce, str):
@@ -112,8 +181,18 @@ def queue_message(bridge, bearer, nonce, value, target, *, roster, return_to_sen
         body = body[marker.end():]
     if no_reply and return_to_sender:
         raise ValueError("no_reply cannot be combined with return_to_sender or reply_to.")
+    ack_match = ACK_LINE.match(body)
+    if ack_match:
+        parsed_ack = ack_match.group(1).lower()
+        if in_reply_to is not None and in_reply_to != parsed_ack:
+            raise ValueError("Conflicting in_reply_to and Bridge-Ack request IDs.")
+        in_reply_to = parsed_ack
+        body = body[ack_match.end():]
+    if in_reply_to is not None and (not isinstance(in_reply_to, str) or not bridge.REQUEST_ID.fullmatch(in_reply_to)):
+        raise ValueError("Invalid in_reply_to request_id.")
     if not body.strip():
         raise ValueError("Expected a nonblank message.")
+    reject_credential_leak(body)
     message = f"[Bridge from {sender}]\n{body}"
     bridge.validate_message(message)
     stored_nonce = f"roster:{nonce}" if roster else nonce
@@ -174,10 +253,19 @@ def queue_message(bridge, bearer, nonce, value, target, *, roster, return_to_sen
         # The queue and audit also carry a stable ID, so an ambiguous retry cannot deliver twice.
         if not path.exists():
             bridge.put(path, {"data": request, "signature": bridge.mac(client["key"], request)})
+    closed_lease = close_matching_reply_lease(
+        bridge,
+        config,
+        target_alias=target,
+        reply_body=body,
+        in_reply_to=in_reply_to,
+        responder_transport="claude",
+    )
     return {
         "state": "queued",
         "request_id": request_id,
         **({"reply_to": resolved_return_alias, "automatic_return": True} if resolved_return_alias else {}),
+        **({"closed_reply_lease": closed_lease} if closed_lease else {}),
     }
 
 

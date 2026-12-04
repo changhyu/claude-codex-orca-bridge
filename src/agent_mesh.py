@@ -10,7 +10,7 @@ import sqlite3
 import subprocess
 import time
 
-from bridge_message import connector_forward_proof, normalize_message
+from bridge_message import connector_forward_proof, normalize_message, reject_credential_leak
 from bridge_settings import CODEX_CLOUD_ALIAS, CODEX_CLOUD_THREAD, ORCA_REPOSITORY, PROJECT_DIR
 from cloud_roster import CONNECTOR_CLIENT, sync_connector_targets
 
@@ -153,6 +153,7 @@ def queue_claude_dispatch(bridge, parent, token, data, *, via_connector=False):
     target, message = data["target"], normalize_message(data["message"])
     if not isinstance(target, str) or not bridge.ALIAS.fullmatch(target):
         raise ValueError("Invalid target alias.")
+    reject_credential_leak(message)
     bridge.validate_message(message)
     config = bridge.secret_file(bridge.BASE / "worker.json")
     client_id = CONNECTOR_CLIENT if via_connector else RELAY_CLIENT

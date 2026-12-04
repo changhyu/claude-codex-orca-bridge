@@ -153,7 +153,10 @@ class BridgeSmokeTest(unittest.TestCase):
         rid = "b" * 32
         tok = "c" * 64
         wrapped = bridge_message.claude_prompt("https://bridge.example.com", rid, tok, "Run unit tests please.")
-        self.assertTrue(wrapped.startswith(f"[Bridge-Reply] POST text/plain https://bridge.example.com/v1/replies/{rid}"))
+        self.assertTrue(wrapped.startswith(f"[Bridge-Request: {rid}]\n"))
+        self.assertNotIn("Bearer", wrapped)
+        self.assertNotIn("/v1/replies/", wrapped)
+        self.assertNotIn(tok, wrapped)
         self.assertNotIn("Bridge-Forward:", wrapped)
         self.assertEqual(bridge_message.normalize_message(wrapped), "Run unit tests please.")
 
@@ -161,6 +164,8 @@ class BridgeSmokeTest(unittest.TestCase):
             "https://bridge.example.com", rid, tok, "Delegate if needed.", allow_forward=True
         )
         self.assertIn("[Delegate] Bridge-Forward:", wrapped_fwd)
+        self.assertNotIn("Bearer", wrapped_fwd)
+        self.assertNotIn(tok, wrapped_fwd)
         self.assertEqual(bridge_message.normalize_message(wrapped_fwd), "Delegate if needed.")
 
         legacy_v1 = (
@@ -312,7 +317,7 @@ class BridgeSmokeTest(unittest.TestCase):
             self.assertEqual(captured["prompt"], "Plain report body by default")
             self.assertEqual(secure_mcp.call("bridge_status", {"request_id": default_rid}, client_cfg)["state"], "delivered")
 
-            # Opt-in expect_reply=True attaches the slim 2-line [Bridge-Reply] fallback envelope
+            # Opt-in expect_reply=True attaches a token-free [Bridge-Request: <rid>] envelope (never a Bearer token)
             reply_resp = secure_mcp.call(
                 "bridge_send",
                 {"target": "claude-peer", "message": "Need synchronous HTTP answer", "expect_reply": True},
@@ -321,7 +326,9 @@ class BridgeSmokeTest(unittest.TestCase):
             reply_rid = reply_resp["request_id"]
             with patch("secure_bridge.subprocess.run", side_effect=fake_run):
                 secure_bridge.process(secure_bridge.location("requests", reply_rid), worker_cfg)
-            self.assertTrue(captured["prompt"].startswith(f"[Bridge-Reply] POST text/plain https://bridge.example.com/v1/replies/{reply_rid}"))
+            self.assertTrue(captured["prompt"].startswith(f"[Bridge-Request: {reply_rid}]\n"))
+            self.assertNotIn("Bearer", captured["prompt"])
+            self.assertNotIn("/v1/replies/", captured["prompt"])
             self.assertNotIn("Bridge-Forward:", captured["prompt"])
             self.assertIn("\n---\nNeed synchronous HTTP answer", captured["prompt"])
             self.assertEqual(secure_mcp.call("bridge_status", {"request_id": reply_rid}, client_cfg)["state"], "input_accepted")
@@ -1483,6 +1490,109 @@ class BridgeSmokeTest(unittest.TestCase):
         cloud_roster.sync_connector_targets(cfg)
         self.assertIn("local-vp", cfg["clients"]["claude_roster_connector"]["allow"])
         self.assertNotIn("dead-session", cfg["clients"]["claude_roster_connector"]["allow"])
+
+    def test_bridge_reply_1_token_free_envelope_lease_close_and_leak_rejection(self):
+        import bridge_message
+        import claude_connector
+        import claude_peer
+        import orca_reply_return
+        import secure_bridge
+        import secure_mcp
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state = root / "state"
+            k_codex = secrets.token_hex(32)
+            k_conn = secrets.token_hex(32)
+            bearer = secrets.token_hex(32)
+
+            worker_cfg = {
+                "https_origin": "https://bridge.example.com",
+                "clients": {
+                    "codex": {"key": k_codex, "label": "Codex", "allow": ["claude-peer", "codex-cloud-peer"]},
+                    "claude_callback": {"key": k_conn, "label": "Claude Peer", "allow": ["codex-cloud-peer"]},
+                    "claude_roster_connector": {"key": k_conn, "label": "Claude Connector", "allow": ["codex-cloud-peer", "claude-peer"]},
+                },
+                "targets": {
+                    "claude-peer": {"transport": "claude", "id": "session_PeerReplyClean1234567890", "available": True},
+                    "codex-cloud-peer": {"transport": "codex-desktop", "host": "durable", "id": "66666666-2222-4333-8444-555555555555", "cloud_live": True, "available": True},
+                },
+            }
+            secure_bridge.put(root / "worker.json", worker_cfg)
+            codex_client = {"id": "codex", "key": k_codex, "allow": ["claude-peer", "codex-cloud-peer"]}
+
+            with patch.object(secure_bridge, "BASE", root), patch.object(secure_bridge, "ROOT", state), \
+                    patch.object(claude_peer, "CLAUDE_ALIAS", "claude-peer"), \
+                    patch.object(claude_peer, "VICE_ALIAS", "codex-cloud-peer"):
+                secure_bridge.ensure_state()
+                with claude_peer.database(secure_bridge) as cdb:
+                    cdb.execute("INSERT INTO credentials VALUES (?, ?)", ("claude-peer", secure_bridge.token_hash(bearer)))
+
+                # 1) Outbound message goes to claude-peer with ZERO Bearer token in prompt
+                captured = {}
+
+                def fake_claude_cli(cmd, **kwargs):
+                    captured["prompt"] = kwargs.get("input", "")
+                    return subprocess.CompletedProcess(cmd, 0, json.dumps({"ok": True, "session_id": "session_PeerReplyClean1234567890"}), "")
+
+                sent = secure_mcp.call(
+                    "bridge_send",
+                    {"target": "claude-peer", "reply_to": "codex-cloud-peer", "message": "Please confirm receipt"},
+                    codex_client,
+                )
+                parent_rid = sent["request_id"]
+                with patch("secure_bridge.subprocess.run", side_effect=fake_claude_cli):
+                    secure_bridge.process(secure_bridge.location("requests", parent_rid), worker_cfg)
+
+                self.assertIn(f"[Bridge-Request: {parent_rid}]", captured["prompt"])
+                self.assertNotIn("Bearer", captured["prompt"])
+                self.assertNotIn("/v1/replies/", captured["prompt"])
+
+                # 2) Answering via official MCP tool (in_reply_to) closes the open reply lease and marks parent 'replied'
+                code, resp = claude_connector.handle(
+                    secure_bridge,
+                    bearer,
+                    json.dumps({
+                        "jsonrpc": "2.0", "id": 10, "method": "tools/call",
+                        "params": {
+                            "name": "send_to_agent",
+                            "arguments": {
+                                "target": "codex-cloud-peer",
+                                "in_reply_to": parent_rid,
+                                "message": "Confirmed via official tool.",
+                            },
+                        },
+                    }).encode("utf-8"),
+                )
+                self.assertEqual(code, 200)
+                structured = resp["result"]["structuredContent"]
+                self.assertEqual(structured["closed_reply_lease"], parent_rid)
+                with secure_bridge.database("callback") as ccon:
+                    rem = ccon.execute("SELECT 1 FROM replies WHERE id=?", (parent_rid,)).fetchone()
+                self.assertIsNone(rem)
+                parent_status = secure_mcp.call("bridge_status", {"request_id": parent_rid}, codex_client)
+                self.assertEqual(parent_status["state"], "replied")
+                self.assertEqual(parent_status["receipt"], "tool_ack")
+                self.assertEqual(orca_reply_return.status(secure_bridge, parent_rid), "replied_via_tool")
+
+                # 3) Leak guard rejects messages containing raw Bearer or [Bridge-Reply] tokens, and redacts excerpts
+                fake_leak = "Authorization: Bearer " + ("ab" * 32)
+                with self.assertRaises(ValueError):
+                    secure_mcp.call("bridge_send", {"target": "claude-peer", "message": fake_leak}, codex_client)
+                code_leak, resp_leak = claude_connector.handle(
+                    secure_bridge,
+                    bearer,
+                    json.dumps({
+                        "jsonrpc": "2.0", "id": 11, "method": "tools/call",
+                        "params": {
+                            "name": "send_to_agent",
+                            "arguments": {"target": "codex-cloud-peer", "message": fake_leak},
+                        },
+                    }).encode("utf-8"),
+                )
+                self.assertEqual(code_leak, 200)
+                self.assertTrue(resp_leak["result"]["isError"])
+                self.assertIn("[REDACTED-BRIDGE-TOKEN]", bridge_message.reply_excerpt("Result: " + fake_leak))
 
 
 if __name__ == "__main__":

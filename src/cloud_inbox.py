@@ -344,7 +344,7 @@ def list_targets_from_turn(bridge, path, authorization):
 
 
 def dispatch_from_turn(bridge, path, authorization, body):
-    from bridge_message import normalize_message
+    from bridge_message import normalize_message, reject_credential_leak
     from codex_outbound import eligible
     from mac_session_registry import resolve_target_alias
     import json
@@ -361,6 +361,7 @@ def dispatch_from_turn(bridge, path, authorization, body):
     req_model, req_effort = parse_model_effort(payload.get("model"), payload.get("effort"))
     requested_target = payload["target"]
     msg_body = normalize_message(payload["message"])
+    reject_credential_leak(msg_body)
     no_reply = payload.get("no_reply", False)
     if not isinstance(requested_target, str) or not bridge.ALIAS.fullmatch(requested_target) or type(no_reply) is not bool:
         raise ValueError("Invalid dispatch fields.")

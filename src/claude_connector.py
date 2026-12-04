@@ -23,6 +23,8 @@ TOOLS = [
                           "description": "Optional idempotency key. Reuse it if retrying the same send."},
                 "return_to_sender": {"type": "boolean",
                                      "description": "Return the outcome to the registered Claude peer chat."},
+                "in_reply_to": {"type": "string", "pattern": "^[0-9a-f]{32}$",
+                                "description": "Optional 32-hex Bridge-Request ID being answered or acknowledged; closes its server-side reply lease."},
             }, "required": ["message"], "additionalProperties": False,
         },
         "annotations": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False},
@@ -57,6 +59,7 @@ TOOLS = [
                 "target": {"type": "string"}, "message": {"type": "string"},
                 "nonce": {"type": "string", "pattern": "^[0-9a-f]{32}$"},
                 "reply_to": {"type": "string", "description": "Registered Claude cloud alias to automatically push the recipient's reply back to."},
+                "in_reply_to": {"type": "string", "pattern": "^[0-9a-f]{32}$", "description": "Optional 32-hex Bridge-Request ID being answered or acknowledged; closes its server-side reply lease."},
                 "no_reply": {"type": "boolean", "description": "Deliver plain body without allocating a reply lease."},
                 "expect_reply": {"type": "boolean", "description": "Attach the compact reply callback envelope when targeting a Claude session."},
                 "model": {"type": "string", "description": "Optional model override (or 'model:effort'). Omit unless requested by the user."},
@@ -114,7 +117,7 @@ def handle(bridge, bearer, raw):
                     raise ValueError("list_agents accepts no arguments.")
                 data = {"agents": directory(bridge)}
             elif params.get("name") == "send_to_agent":
-                if not {"target", "message"} <= set(args) <= {"target", "message", "nonce", "reply_to", "no_reply", "expect_reply", "model", "effort"}:
+                if not {"target", "message"} <= set(args) <= {"target", "message", "nonce", "reply_to", "in_reply_to", "no_reply", "expect_reply", "model", "effort"}:
                     raise ValueError("Invalid send_to_agent arguments.")
                 for flag in ("no_reply", "expect_reply"):
                     if type(args.get(flag, False)) is not bool:
@@ -140,7 +143,8 @@ def handle(bridge, bearer, raw):
                 else:
                     data = claude_peer.queue_message(
                         bridge, bearer, args.get("nonce", uuid.uuid4().hex),
-                        text, args["target"], roster=True, return_alias=reply_to, no_reply=no_reply, expect_reply=expect_reply,
+                        text, args["target"], roster=True, return_alias=reply_to, in_reply_to=args.get("in_reply_to"),
+                        no_reply=no_reply, expect_reply=expect_reply,
                         model=args.get("model"), effort=args.get("effort"),
                     )
             else:
